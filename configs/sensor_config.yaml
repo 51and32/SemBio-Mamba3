@@ -1,0 +1,4 @@
+# Official downstream order, zero-based. Verify physical locations with the archive metadata.
+indices: [7, 8, 11, 12, 0, 2]
+labels: [left_forearm, right_forearm, left_shank, right_shank, head, pelvis]
+joints: [18, 19, 4, 5, 15, 0]

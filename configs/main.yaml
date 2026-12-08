@@ -1,0 +1,85 @@
+paths:
+  raw: data/raw/DIP_IMU
+  processed: data/processed/main
+  run: runs/main
+  smpl: assets/smpl/SMPL_male.pkl
+  sensors: configs/sensor_config.yaml
+  calibration: assets/calibration/dipimu.json
+data:
+  fps: 60
+  window: 240
+  stride: 120
+  semantic_window: 30
+  trim: 6
+  max_gap: 4
+  feedback_fraction: 0.2
+  train: [s_01, s_02, s_03, s_04, s_05, s_06, s_07]
+  val: [s_08]
+  test: [s_09, s_10]
+model:
+  backend: mamba3
+  base: 64
+  dim: 128
+  layers: 4
+  heads: 4
+  dropout: 0.1
+  checkpoint: true
+  use_semantic: true
+  use_distillation: true
+  use_biomechanical_constraint: true
+  use_ddpg: true
+  use_static_semantic: true
+  use_global_semantic: true
+  use_window_semantic: true
+  use_frame_semantic: true
+  use_graph: true
+  use_static_graph: true
+  use_signal_graph: true
+  use_semantic_graph: true
+  use_cross_attention: true
+  use_joint_constraint: true
+  use_kinematic_constraint: true
+  use_coordination_constraint: true
+  use_auxiliary_smpl: true
+train:
+  seed: 42
+  batch: 8
+  accumulation: 4
+  bf16: true
+  clip: 1.0
+  weight_decay: 0.0001
+  warmup: 5
+  patience: 15
+  lr: {semantic: 0.0001, distillation: 0.0003, baseline: 0.0003, generator: 0.0003, ddpg: 0.00003}
+  epochs: {semantic: 50, distillation: 50, baseline: 100, generator: 100, ddpg: 30}
+loss:
+  weights: [1.0, 1.0, 0.4, 0.1, 0.2, 0.1]
+  auxiliary: 0.5
+rl:
+  steps: 10
+  warmup_replay: 8
+  batch: 64
+  capacity: 10000
+  hidden: 128
+  actor_lr: 0.0001
+  critic_lr: 0.001
+  gamma: 0.99
+  tau: 0.005
+  noise: 0.1
+  lower: 0.25
+  upper: 2.0
+  signal_weight: 0.7
+  pose_weight: 0.3
+  penalty: 1.0
+  tolerance: 0.05
+pose:
+  transpose:
+    root: external/TransPose
+    weights: external/TransPose/data/weights.pt
+  dip:
+    root: external/dip18
+    command: []
+  pip:
+    root: external/PIP
+    command: []
+

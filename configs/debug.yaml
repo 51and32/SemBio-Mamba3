@@ -1,0 +1,19 @@
+extends: main.yaml
+paths: {processed: data/processed/debug, raw: data/debug/DIP_IMU, run: runs/debug}
+data: {window: 16, stride: 8, semantic_window: 4, trim: 0}
+model:
+  backend: debug-gru
+  base: 16
+  dim: 16
+  layers: 1
+  dropout: 0.0
+  checkpoint: false
+  use_joint_constraint: false
+  use_kinematic_constraint: false
+train:
+  batch: 4
+  accumulation: 2
+  bf16: false
+  warmup: 0
+  epochs: {semantic: 1, distillation: 1, baseline: 1, generator: 1, ddpg: 1}
+rl: {steps: 2, batch: 2, warmup_replay: 2}

@@ -1,0 +1,63 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Python environments
+.venv/
+venv/
+env/
+.conda/
+
+# Datasets
+data/
+datasets/
+DIP-IMU/
+raw_data/
+processed_data/
+
+# Model checkpoints
+checkpoints/
+weights/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# Experiment outputs
+outputs/
+runs/
+wandb/
+tensorboard/
+logs/
+*.log
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Licensed SMPL assets
+/assets/smpl/*.pkl
+
+# DIP pretrained checkpoints
+/external/dip18/train_and_eval/models/
+
+# TensorFlow checkpoints
+*.data-*-of-*
+*.index
+*.meta
+
+# Large experiment artifacts
+*.safetensors
+*.npz
+events.out.tfevents.*
+

@@ -1,0 +1,5 @@
+numpy>=1.26
+PyYAML>=6
+matplotlib>=3.8
+pytest>=8
+# Install CUDA PyTorch and official mamba-ssm separately. See README.

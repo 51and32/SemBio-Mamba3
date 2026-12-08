@@ -1,0 +1,8 @@
+{
+  "frame": "DIP-IMU SMPL inertial",
+  "source": "",
+  "rest_joints_m": [],
+  "offset_m": [],
+  "mount_R": [],
+  "joint_limits": []
+}

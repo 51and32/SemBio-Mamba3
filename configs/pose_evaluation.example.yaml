@@ -1,0 +1,6 @@
+extends: main.yaml
+pose:
+  pip:
+    command: [/path/to/pip/env/bin/python, "{project}/scripts/pip_runner.py", "{input}", "{output}", --smpl, "{project}/assets/smpl/SMPL_male.pkl"]
+  dip:
+    command: [/path/to/dip/env/bin/python, "{project}/scripts/dip_runner.py", "{input}", "{output}", --model-dir, train_and_eval/models/REPLACE_WITH_VERIFIED_CHECKPOINT_FOLDER]
