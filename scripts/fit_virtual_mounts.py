@@ -1,18 +1,21 @@
 """Fit candidate constant mounting transforms and lever arms on the gradient split."""
 import _bootstrap
 from pathlib import Path
+from hashlib import sha256
 import json
+import math
 
 import numpy as np
 import torch
 
 from build_joint_calibration import add_joint_limits
 
+from sembio.calibration import check_mounts
 from sembio.config import cli, paths, semantic_dir, sensor_config, write_json
 from sembio.data import load_manifest
-from sembio.kinematics import acceleration, fk, load_smpl_rest
+from sembio.kinematics import acceleration, fk, load_smpl_rest, supported_acceleration
 from sembio.losses import correlations
-from sembio.rotation import axis_to_matrix, geodesic, project
+from sembio.rotation import axis_to_matrix, project
 
 
 def fit_coordination(root, labels_dir, rows, indices, frame_rate):
@@ -42,10 +45,12 @@ def fit_coordination(root, labels_dir, rows, indices, frame_rate):
             "coord_available":(counts >= 2).tolist()}
 
 
-def fit(cfg, output, source, joint_limits=False):
+def fit(cfg, output, source, joint_limits=False, validation_output=None):
     loc=paths(cfg)
     if output.exists():
         raise FileExistsError(output)
+    if validation_output is not None and (validation_output.resolve() == output.resolve() or validation_output.exists()):
+        raise FileExistsError(validation_output)
     rest=load_smpl_rest(loc["smpl"])
     sensor=sensor_config(cfg)
     indices=sensor["indices"]
@@ -54,7 +59,12 @@ def fit(cfg, output, source, joint_limits=False):
     scale=float(cfg["data"].get("acceleration_scale_to_mps2", 1.0))
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("Calibration acceleration scale must be positive and finite")
-    rows=[r for r in load_manifest(cfg)["sequences"] if r["split"]=="train"]
+    manifest = load_manifest(cfg)
+    rows = [r for r in manifest["sequences"] if r["split"] == "train"]
+    validation = [r for r in manifest["sequences"] if r["split"] == "val"]
+    sources = {r["sha256"] for r in rows}
+    if sources & {r["sha256"] for r in validation}:
+        raise ValueError("Gradient training and calibration validation contain the same recording")
     rotations=[]
     matrices=[]
     targets=[]
@@ -71,7 +81,7 @@ def fit(cfg, output, source, joint_limits=False):
         counts.append(keep.sum(0))
         ddr=acceleration(r[None],fps)[0]
         ddp=acceleration(p[None],fps)[0]
-        valid=keep[4:] & keep[2:-2] & keep[:-4]
+        valid = supported_acceleration(keep[None])[0]
         for j in range(5):
             good=valid[:,j] & valid[:,5]
             design=torch.zeros(int(good.sum()),3,18)
@@ -96,8 +106,9 @@ def fit(cfg, output, source, joint_limits=False):
         w=(3/residual.abs().clamp_min(3)).unsqueeze(-1)
         lhs=x.T@(x*w)/len(x) + torch.eye(18,dtype=x.dtype)*1e-4
         offset=torch.linalg.solve(lhs,(x.T@(w[:,0]*y))/len(x))
-    before=y.square().mean().sqrt()
-    after=(x@offset-y).square().mean().sqrt()
+    before = float(y.square().mean().sqrt())
+    after = float((x@offset-y).square().mean().sqrt())
+    del matrices, targets, x, y, residual, w
     record={"frame":"DIP-IMU SMPL inertial","source":source,
                        "method":"Candidate mount averaging in SO(3); gradient-split Huber fit of common-translation-free lever arms",
                        "rest_joints_m":rest.tolist(),"mount_R":mount.tolist(),
@@ -105,18 +116,40 @@ def fit(cfg, output, source, joint_limits=False):
                        "train_residual_rmse_before":float(before),"train_residual_rmse_after":float(after),
                        "condition_number":cond, "sensor_indices": indices,
                        "acceleration_scale_to_mps2":scale,
-                       "train_sequence_hashes":sorted({r["sha256"] for r in rows})}
+                       "acceleration_unit":cfg["data"].get("acceleration_unit", "archive_units"),
+                       "acceleration_gravity":cfg["data"].get("acceleration_gravity", "unspecified"),
+                       "acceleration_frame":cfg["data"].get("acceleration_frame", "unspecified"),
+                       "train_sequence_hashes":sorted(sources)}
     if joint_limits:
         add_joint_limits(record)
         if cfg["model"]["use_semantic"] and cfg["model"]["use_coordination_constraint"]:
             record["coordination"] = fit_coordination(loc["processed"], semantic_dir(cfg), rows, indices, fps)
+    training = check_mounts(loc["processed"], rows, sensor, fps, record, scale_check=True)
+    angle = math.radians(training["orientation"]["rmse_deg"])
+    linear = training["relative_acceleration_all_pairs"]["fitted_offset"]["component_rmse_mps2"]
+    record["kinematic_reference"] = {"orientation_rad": max(angle, math.radians(0.5)),
+                                     "acceleration_mps2": max(linear, 0.1),
+                                     "source": "gradient training, pooled measured frames and all unordered IMU pairs",
+                                     "raw_orientation_rmse_rad": angle, "raw_acceleration_rmse_mps2": linear}
+    report = None
+    if validation_output is not None:
+        held_out = check_mounts(loc["processed"], validation, sensor, fps, record)
+        report = {"schema": 1, "acceleration_unit": record["acceleration_unit"],
+                  "acceleration_scale_to_mps2": scale, "acceleration_gravity": record["acceleration_gravity"],
+                  "acceleration_frame": record["acceleration_frame"], "source": source,
+                  "normalization": record["kinematic_reference"], "training": training, "validation": held_out}
     write_json(output, record)
     print(output)
+    if report is not None:
+        report["calibration_sha256"] = sha256(output.read_bytes()).hexdigest()
+        write_json(validation_output, report)
+        print(validation_output)
 
 
 if __name__=="__main__":
     def options(p):
         p.add_argument("--output", type=Path)
+        p.add_argument("--validation-output", type=Path, help="Separate physics report on the validation split")
         p.add_argument("--confirmed-source",
                        help="Override the documented common-frame, scale and gravity assumptions")
         p.add_argument("--for-experiment", action="store_true",
@@ -130,4 +163,7 @@ if __name__=="__main__":
     source = args.confirmed_source or cfg["data"].get("calibration_source")
     if not source:
         raise ValueError("Document the dataset and unit assumptions in calibration_source")
-    fit(cfg, output, source, joint_limits=args.for_experiment)
+    report = args.validation_output
+    if args.for_experiment and report is None:
+        report = output.with_suffix(".validation.json")
+    fit(cfg, output, source, joint_limits=args.for_experiment, validation_output=report)

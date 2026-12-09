@@ -1,5 +1,6 @@
 """SMPL rigid kinematics and calibrated virtual sensors in the inertial frame."""
 import json
+import math
 
 import numpy as np
 import torch
@@ -27,6 +28,14 @@ def fk(local, rest):
 def acceleration(position, fps):
     # Central difference with a two-frame step to reduce sensitivity to frame-to-frame jitter.
     return (position[:,4:] - 2*position[:,2:-2] + position[:,:-4]) * (fps/2)**2
+
+
+def supported_acceleration(measured):
+    return measured[:, :-4] & measured[:, 2:-2] & measured[:, 4:]
+
+
+def linear_residual(position, measured_acceleration, fps):
+    return acceleration(position, fps) - measured_acceleration[:, 2:-2]
 
 
 def intrinsic_xyz_penalty(rotation, lower, upper):
@@ -76,11 +85,27 @@ class Biomechanics(nn.Module):
             self.acceleration_scale = float(d.get("acceleration_scale_to_mps2", 1.0))
             if not np.isfinite(self.acceleration_scale) or self.acceleration_scale <= 0:
                 raise ValueError("Expected a positive calibration acceleration scale")
-            if config["loss"].get("require_gradient_calibration") and training_sources is not None:
+            require_fit = config["loss"].get("require_gradient_calibration") and training_sources is not None
+            reference = d.get("kinematic_reference")
+            if require_fit:
+                meta = ("acceleration_unit", "acceleration_gravity", "acceleration_frame")
+                documented = all(d.get(key) == config["data"].get(key) for key in meta if key in config["data"])
                 if (set(d.get("train_sequence_hashes", ())) != set(training_sources)
                         or d.get("sensor_indices") != indices
-                        or self.acceleration_scale != config["data"].get("acceleration_scale_to_mps2", 1.0)):
-                    raise ValueError("Refit calibration against the current training split and sensor configuration")
+                        or self.acceleration_scale != config["data"].get("acceleration_scale_to_mps2", 1.0)
+                        or reference is None or not documented):
+                    raise ValueError("Refit calibration against the current training split and physical scale")
+            if reference is None:
+                reference = {"orientation_rad": 1.0, "acceleration_mps2": 9.81}
+            self.angle_scale = float(reference["orientation_rad"])
+            self.linear_scale = float(reference["acceleration_mps2"])
+            if not all(math.isfinite(x) and x > 0 for x in (self.angle_scale, self.linear_scale)):
+                raise ValueError("Angle and acceleration scales must be separately positive and finite")
+            weights = config["loss"].get("kinematic_mix", {"orientation": 0.5, "acceleration": 0.5})
+            mix = (float(weights["orientation"]), float(weights["acceleration"]))
+            if any(not math.isfinite(x) or x < 0 for x in mix) or sum(mix) <= 0:
+                raise ValueError("Kinematic loss weights must be finite, nonnegative and not all zero")
+            self.kinematic_mix = tuple(x/sum(mix) for x in mix)
             if "coordination" in d:
                 prior = d["coordination"]
                 for name in ("coord_mean", "coord_spread", "coord_available"):
@@ -126,15 +151,13 @@ class Biomechanics(nn.Module):
         missing = ~observed
         target = measured & missing[:, None]
         angular = geodesic(virtual_ori, ori)[target]
-        accel = acc * self.acceleration_scale
-        delta = (accel*missing[:, None, :, None]).sum(2, keepdim=True) - accel
-        displacement = (virtual_pos*missing[:, None, :, None]).sum(2, keepdim=True) - virtual_pos
-        diff = acceleration(displacement, self.fps) - delta[:, 2:-2]
-        supported = measured[:, :-4] & measured[:, 2:-2] & measured[:, 4:]
+        per_sensor = linear_residual(virtual_pos, acc*self.acceleration_scale, self.fps)
+        diff = (per_sensor * missing[:, None, :, None]).sum(2, keepdim=True) - per_sensor
+        supported = supported_acceleration(measured)
         pair = supported & (supported & missing[:, None]).any(-1, keepdim=True) & observed[:, None]
         return angular, diff[pair]
 
-    def losses(self, local, true_pose, acc, ori, observed, valid, measured=None):
+    def losses(self, local, true_pose, acc, ori, observed, valid, measured=None, diagnostics=None):
         aux = geodesic(local,axis_to_matrix(true_pose))[valid].mean()
         joint, kin = aux*0, aux*0
         if self.limits:
@@ -155,9 +178,20 @@ class Biomechanics(nn.Module):
             available = valid[..., None] if measured is None else valid[..., None] & measured
             available = available.expand(acc.shape[:-1])
             angular, offsets = self.residual(local, acc, ori, observed, available)
-            angle_loss = angular.mean() if angular.numel() else aux*0
-            relative = torch.nn.functional.smooth_l1_loss(offsets/9.81, torch.zeros_like(offsets)) if offsets.numel() else aux*0
-            kin = angle_loss + relative
+            angle = angular.mean() if angular.numel() else aux*0
+            standardized = offsets/self.linear_scale
+            relative = torch.nn.functional.smooth_l1_loss(
+                standardized, torch.zeros_like(standardized)) if offsets.numel() else aux*0
+            # Log compression keeps early pose-branch errors from dominating either component.
+            angle_loss = torch.log1p(angle/self.angle_scale)
+            linear_loss = torch.log1p(relative)
+            kin = self.kinematic_mix[0]*angle_loss + self.kinematic_mix[1]*linear_loss
+            if diagnostics is not None:
+                diagnostics.update(kin_orientation_deg=float(angle.detach().rad2deg()) if angular.numel() else 0.0,
+                                   kin_acc_rmse_mps2=float(offsets.detach().square().mean().sqrt()) if offsets.numel() else 0.0,
+                                   kin_orientation_normalized=float(angle_loss.detach()),
+                                   kin_acc_normalized=float(linear_loss.detach()),
+                                   kin_orientation_frames=angular.numel(), kin_acc_pairs=len(offsets))
         return joint, kin, aux
 
 

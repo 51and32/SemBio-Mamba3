@@ -23,7 +23,7 @@
 
 ## 训练与恢复
 
-新版默认写入 data/processed/main_v2 和 runs/main_v2。使用原始归档重新预处理、构造标签并训练。批量命令会在固定权重完整生成器之前，用梯度训练区间重新拟合虚拟传感器、关节约束及语义条件协调统计。
+新版默认写入 data/processed/main_v2 和 runs/main_v2。使用原始归档重新预处理、构造标签并训练。批量命令会在固定权重完整生成器之前，用梯度训练区间重新拟合虚拟传感器、关节约束及语义条件协调统计。物理阶段使用 m/s² 并独立记录冻结验证的角度与相对加速度。 [物理标定](docs/BIOMECHANICAL_CALIBRATION.md)
 
     bash scripts/run_main_experiment.sh configs/main.yaml audit
     python scripts/profile_model.py --config configs/main.yaml --stage baseline

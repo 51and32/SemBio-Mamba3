@@ -5,7 +5,7 @@ import torch
 from .rotation import geodesic
 
 
-def plot_sample(output, name, acc, ori, truth_acc, truth_ori, fps):
+def plot_sample(output, name, acc, ori, truth_acc, truth_ori, fps, acceleration_unit="archive units"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -18,7 +18,7 @@ def plot_sample(output, name, acc, ori, truth_acc, truth_ori, fps):
         ax[0].plot(time,truth_acc[:,i],label=f"{axis} observed")
         ax[0].plot(time,acc[:,i],ls="--",color=ax[0].lines[-1].get_color(),label=f"{axis} reconstructed")
     ax[0].legend(ncol=3,fontsize=8)
-    ax[0].set(xlabel="Time (s)",ylabel="Acceleration\n(archive units)")
+    ax[0].set(xlabel="Time (s)",ylabel=f"Acceleration\n({acceleration_unit})")
     ax[1].plot(time,error,color="tab:red")
     ax[1].set(xlabel="Time (s)",ylabel="Orientation error (deg)")
     for data,label in ((truth_acc,"Observed"),(acc,"Reconstructed")):

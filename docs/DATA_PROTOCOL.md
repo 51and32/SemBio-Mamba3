@@ -13,7 +13,7 @@ DIP-IMU 发布说明记载 64 段、339,295 帧。本机归档实际读取 10 �
 | 5 | 0 | head | 头，SMPL 15 |
 | 6 | 2 | belly | 骨盆参考，SMPL 0 |
 
-保留发布后的共同坐标与加速度数值。DIP 论文说明其原始标定过程已处理重力，并转至 SMPL 坐标系。当前归档的精确物理单位尚无独立标定证据，信号评价使用 archive units。物理残差的 scale=1 为显式假设，比例与依据分别进入配置、校准与评价元数据。 [DIP 标定](https://arxiv.org/html/1810.04703#S4) · [TransPose 预处理](https://github.com/Xinyu-Yi/TransPose/blob/main/preprocess.py)
+保留发布后的共同 SMPL 坐标与加速度数值。DIP 论文第 4.2 节说明重力补偿。作者采集代码读取 Xsens FreeAcc，厂商手册给出的单位为 m/s²。归档转换比例为 1.0。物理残差和信号表均使用 SI 尺度，TransPose 在进入网络时按官方实现另行归一化。 [DIP 标定](https://arxiv.org/html/1810.04703#S4.SS2) · [作者采集代码](https://github.com/eth-ait/dip18/blob/eadd5f60db8975d499651d34268ba97b5282dccc/live_demo/read_mtw.cs) · [Xsens 手册](https://www.movella.com/hubfs/Downloads/Manuals/MTw_Awinda_User_Manual.pdf#page=46)
 
 ## 数据隔离与有效区间
 
@@ -32,4 +32,4 @@ DIP-IMU 发布说明记载 64 段、339,295 帧。本机归档实际读取 10 �
 
 推理期间最后再合并五条原始观测。整段连续区间重叠以 Hann 权重融合，加速度保留归档标度，方向投影到 SO(3)。骨盆失效时，重建仍在原共同坐标完成，随后由各下游适配器使用补齐的骨盆做归一化。TransPose 官方入口使用 72 维，PIP 在隔离进程使用自己的加速度缩放和物理优化，采用一致的中性启动。
 
-信号按失效路实测帧评分，谱误差使用连续实测区间。角速度指标由方向矩阵差分获得。运动学残差使用 SIP 参考姿态和冻结训练校准，按两帧跨度差分计算，尺度假设随评价记录。每条原始记录的各连续区间按对应帧数加权，各记录与失效位随后做宏平均。按官方编号报告上肢、下肢、步态、自由运动、物体交互五类采集协议。参考姿态指标采用官方根对齐及关节约定，TransPose Jitter 单位为 100 m/s³，PIP 表使用 km/s³。 [TransPose 评估](https://github.com/Xinyu-Yi/TransPose/blob/main/evaluate.py) · [PIP 评估](https://github.com/Xinyu-Yi/PIP/blob/main/evaluate.py)
+信号按失效路实测帧评分，谱误差使用连续实测区间。角速度指标由方向矩阵差分获得。运动学残差使用 SIP 参考姿态和冻结训练校准，按两帧跨度差分计算，尺度和单位随评价记录。每条原始记录的各连续区间按对应帧数加权，各记录与失效位随后做宏平均。按官方编号报告上肢、下肢、步态、自由运动、物体交互五类采集协议。参考姿态指标采用官方根对齐及关节约定，TransPose Jitter 单位为 100 m/s³，PIP 表使用 km/s³。 [TransPose 评估](https://github.com/Xinyu-Yi/TransPose/blob/main/evaluate.py) · [PIP 评估](https://github.com/Xinyu-Yi/PIP/blob/main/evaluate.py)

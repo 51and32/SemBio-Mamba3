@@ -169,12 +169,16 @@ class Stage:
         if name=="distillation":
             return distillation(signal,text,ex.indices,observed,valid,ex.step,batch["label_mask"]), {}
         target = {**batch, **{k: batch[k][:,:,ex.indices] for k in ("acc","ori","measured")}}
-        terms,aux = reconstruction(pred,target,observed,ex.mean[ex.indices],ex.std[ex.indices],self.biomech,semantic,
-                                   name!="baseline" and self.cfg["model"]["use_biomechanical_constraint"] and self.cfg["model"]["use_coordination_constraint"])
+        physical = {}
+        coord = (name != "baseline" and self.cfg["model"]["use_biomechanical_constraint"]
+                 and self.cfg["model"]["use_coordination_constraint"])
+        terms, aux = reconstruction(pred, target, observed, ex.mean[ex.indices], ex.std[ex.indices],
+                                    self.biomech, semantic, coord, diagnostics=physical)
         measured = missing_only(target["measured"],observed) & valid
         da = missing_only(pred[0]*ex.std[ex.indices]+ex.mean[ex.indices]-target["acc"],observed)
         dr = geodesic(missing_only(pred[1],observed),missing_only(target["ori"],observed))
         stats = {name:float(value.detach()) for name,value in zip(("acc","ori","pcc","joint","kin","coord"),terms)}
+        stats.update(physical)
         stats.update({"physical_mae":float(da[measured].detach().abs().mean()) if measured.any() else 0.,
                       "orientation_rad":float(dr[measured].detach().mean()) if measured.any() else 0.,
                       "aux":float(aux.detach())})
@@ -292,8 +296,17 @@ class Stage:
                         group = min(accumulation,len(loader)-(i//accumulation)*accumulation)
                         (loss/group).backward()
                 stats["objective"] = float(loss.detach())
+                raw_metrics = {"kin_orientation_deg", "kin_acc_rmse_mps2",
+                               "kin_orientation_frames", "kin_acc_pairs"}
                 for key,value in stats.items():
-                    total[key] = total.get(key,0)+value*n
+                    if key not in raw_metrics:
+                        total[key] = total.get(key,0)+value*n
+                if "kin_orientation_frames" in stats:
+                    angles, pairs = stats["kin_orientation_frames"], stats["kin_acc_pairs"]
+                    total["kin_orientation_frames"] = total.get("kin_orientation_frames", 0) + angles
+                    total["kin_acc_pairs"] = total.get("kin_acc_pairs", 0) + pairs
+                    total["kin_orientation_deg"] = total.get("kin_orientation_deg", 0) + stats["kin_orientation_deg"]*angles
+                    total["kin_acc_rmse_mps2"] = total.get("kin_acc_rmse_mps2", 0) + stats["kin_acc_rmse_mps2"]**2*pairs
                 count += n
             if training and ((i+1)%accumulation==0 or i+1==len(loader)):
                 nn.utils.clip_grad_norm_(self.model.parameters(),cfg["clip"],error_if_nonfinite=True)
@@ -316,7 +329,17 @@ class Stage:
                     self.previous, self.current, self.control_weights, state = self.current, after, weights, None
                 if updates==stop_after:
                     break
-        return {key:value/count for key,value in total.items()}, updates
+        stats = {key:value/count for key,value in total.items()}
+        for metric, support in (("kin_orientation_deg", "kin_orientation_frames"),
+                                ("kin_acc_rmse_mps2", "kin_acc_pairs")):
+            if support in total:
+                stats[support] = int(total[support])
+                if total[support]:
+                    raw = total[metric]/total[support]
+                    stats[metric] = math.sqrt(raw) if metric == "kin_acc_rmse_mps2" else raw
+                else:
+                    stats[metric] = None
+        return stats, updates
 
 
 def execute(config,name,resume=False,profile=False):

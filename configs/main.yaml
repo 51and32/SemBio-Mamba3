@@ -4,7 +4,7 @@ paths:
   run: runs/main_v2
   smpl: assets/smpl/SMPL_male.pkl
   sensors: configs/sensor_config.yaml
-  calibration: data/processed/main_v2/calibration.json
+  calibration: data/processed/main_v2/calibration.si.json
 data:
   fps: 60
   window: 240
@@ -14,9 +14,11 @@ data:
   max_gap: 4
   long_gap_policy: segment
   min_segment_frames: 120
-  acceleration_unit: archive_units
+  acceleration_unit: "m/s^2"
   acceleration_scale_to_mps2: 1.0
-  calibration_source: "DIP paper section 4.2 describes gravity removal and common SMPL coordinates. Scale 1.0 is a provisional archive assumption, not a measured conversion."
+  calibration_source: "DIP paper section 4.2, authors' Xsens FreeAcc acquisition and MTw Awinda manual page 46: released linear acceleration is gravity-compensated in the common SMPL frame, in m/s^2."
+  acceleration_gravity: removed
+  acceleration_frame: dipimu_common_smpl
   feedback_fraction: 0.2
   train: [s_01, s_02, s_03, s_04, s_05, s_06, s_07]
   val: [s_08]
@@ -61,6 +63,7 @@ loss:
   weights: [1.0, 1.0, 0.4, 0.1, 0.2, 0.1]
   auxiliary: 0.5
   require_gradient_calibration: true
+  kinematic_mix: {orientation: 0.5, acceleration: 0.5}
 rl:
   steps: 10
   warmup_replay: 8

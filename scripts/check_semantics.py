@@ -35,7 +35,8 @@ def render(config):
     name=sensor_config(config)["labels"]
     fig,ax=plt.subplots(3,1,figsize=(13,8),sharex=True,layout="constrained")
     ax[0].plot(t,np.linalg.norm(acc[:,indices],axis=-1),label=name)
-    ax[0].set_ylabel("Acceleration magnitude\n(archive units)")
+    unit = config["data"].get("acceleration_unit", "archive units")
+    ax[0].set_ylabel(f"Acceleration magnitude\n({unit})")
     ax[0].legend(ncol=3,fontsize=8)
     speed=np.rad2deg(angle(pose[:-1],pose[1:]))*config["data"]["fps"]
     ax[1].plot(t[1:],speed[:,[18,19,4,5,15]],label=["L elbow","R elbow","L knee","R knee","Head"])

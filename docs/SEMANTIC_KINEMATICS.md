@@ -38,7 +38,7 @@
 
 ## 运行
 
-已有新版预处理 data/processed/main_v2 时，从 labels 阶段开始。该配置复用原有 IMU 数据目录并使用独立语义、校准和运行目录。
+已有新版预处理 data/processed/main_v2 时，从 labels 阶段开始。该配置复用原有 IMU 数据目录并使用独立语义、校准和运行目录。物理校准输出为 calibration.kinematics.si.json 及配套验证报告。
 
     bash scripts/run_main_experiment.sh configs/semantic_kinematics.yaml labels
 

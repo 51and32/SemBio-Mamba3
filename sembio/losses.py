@@ -79,7 +79,7 @@ def coordination_prior(acc, observed, measured, probabilities, biomech):
     return torch.stack(terms).mean() if terms else acc.sum()*0
 
 
-def reconstruction(pred, batch, observed, mean, std, biomech=None, semantic=None, coord=False):
+def reconstruction(pred, batch, observed, mean, std, biomech=None, semantic=None, coord=False, diagnostics=None):
     a, r, pose, _ = pred
     valid = batch["valid"]
     measured = missing_only(batch["measured"],observed) & valid
@@ -94,7 +94,8 @@ def reconstruction(pred, batch, observed, mean, std, biomech=None, semantic=None
     joint = kin = aux = coord_loss = loss_acc*0
     restored_a, restored_r = restore(pred,batch["acc"],batch["ori"],observed,mean,std)
     if pose is not None and biomech is not None:
-        joint, kin, aux = biomech.losses(from_6d(pose),batch["pose"],restored_a,restored_r,observed,valid,batch["measured"])
+        joint, kin, aux = biomech.losses(from_6d(pose), batch["pose"], restored_a, restored_r,
+                                        observed, valid, batch["measured"], diagnostics)
     if coord:
         available = valid[..., None] & batch["measured"]
         coord_loss = coordination(restored_a, restored_r, batch["acc"], batch["ori"],

@@ -160,7 +160,8 @@ def evaluate(cfg, names, pose_names, split, output, plots=False):
                     from .plots import plot_graph, plot_sample
                     from .generator import pack
                     plot_name = f"{name}_{label}"
-                    plot_sample(out,plot_name,a[:,failed],r[:,failed],acc[:,failed],ori[:,failed],fps)
+                    plot_sample(out, plot_name, a[:,failed], r[:,failed], acc[:,failed], ori[:,failed],
+                                fps, cfg["data"].get("acceleration_unit", "archive units"))
                     n=min(len(acc),cfg["data"]["window"])
                     x=pack(acc[None,:n],ori[None,:n],visible,ex.mean[ex.indices],ex.std[ex.indices])
                     val=torch.ones(1,n,device=ex.device,dtype=torch.bool)
@@ -203,6 +204,8 @@ def evaluate(cfg, names, pose_names, split, output, plots=False):
         "acceleration_unit":cfg["data"].get("acceleration_unit","archive_units"),
         "kinematic_reference":"SIP SMPL with training-only virtual sensor calibration" if kin is not None else None,
         "kinematic_scale_to_mps2":kin.acceleration_scale if kin is not None else None,
+        "kinematic_metrics_units": {"kinematic_orientation_deg": "degree",
+                                    "kinematic_acc_residual": "m/s^2 (component RMSE)"} if kin is not None else None,
         "kinematic_calibration_source":cfg["data"].get("calibration_source") if kin is not None else None,
         "aggregation":"Frame-count weighted interval scores within each recording and failure, then macro mean.",
         "ddpg_selection":json.loads(selection_path.read_text(encoding="utf-8")) if selection_path.is_file() else None

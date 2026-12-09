@@ -194,7 +194,12 @@ def preprocess(config):
 def load_manifest(config):
     path = paths(config)["processed"] / "manifest.json"
     result = json.loads(path.read_text(encoding="utf-8"))
-    if result["data"] != config["data"] or result["sensor_indices"] != sensor_config(config)["indices"]:
+    # These fields document the archived values. Preprocessing copies them without conversion.
+    calibration_metadata = {"acceleration_unit", "acceleration_scale_to_mps2", "calibration_source",
+                            "acceleration_gravity", "acceleration_frame"}
+    saved = {k: v for k, v in result["data"].items() if k not in calibration_metadata}
+    configured = {k: v for k, v in config["data"].items() if k not in calibration_metadata}
+    if saved != configured or result["sensor_indices"] != sensor_config(config)["indices"]:
         raise ValueError("Dataset manifest and configuration differ")
     intervals = {}
     names = set()
