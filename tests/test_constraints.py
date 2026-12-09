@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 import torch
@@ -38,7 +39,7 @@ def test_biomechanics_gradients(tmp_path):
 
 
 def test_real_window_cpu_debug_forward_and_backward():
-    formal=load(ROOT/"configs/main.yaml")
+    formal=load(os.environ.get("SEMBIO_TEST_CONFIG", ROOT/"configs/main.yaml"))
     if not (paths(formal)["processed"]/"manifest.json").is_file():
         pytest.skip("Real processed DIP-IMU absent")
     data=Windows(formal,"train")[0]

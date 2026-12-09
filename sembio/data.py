@@ -65,7 +65,7 @@ def audit(config):
     print(f"{report['sequences']} sequences; {report['frames']} frames; {len(report['subjects'])} subjects")
 
 
-def split_files(root, data, seed):
+def split_files(root, data):
     groups = {kind: set(data[kind]) for kind in ("train", "val", "test")}
     if sum(map(len, groups.values())) != len(set.union(*groups.values())):
         raise ValueError("Subject split overlaps")
@@ -74,17 +74,24 @@ def split_files(root, data, seed):
     if actual != set.union(*groups.values()):
         raise ValueError(f"Configured subject set differs from archive: {sorted(actual)}")
     result = {p: kind for p in files for kind, subjects in groups.items() if p.parent.name in subjects}
-    # Select feedback sequences within each training subject before any windows exist.
-    rng = random.Random(seed)
-    for subject in sorted(groups["train"]):
-        candidates = [p for p, kind in result.items() if kind == "train" and p.parent.name == subject]
-        rng.shuffle(candidates)
-        count = min(len(candidates) - 1, max(1, round(len(candidates) * data["feedback_fraction"])))
-        for p in candidates[:count]:
-            result[p] = "feedback"
-    if "feedback" not in result.values():
-        raise ValueError("Feedback requires multiple recordings in at least one training subject")
     return result
+
+
+def reserve_feedback(splits, retained, fraction, seed):
+    if not 0 < fraction < 1:
+        raise ValueError("feedback_fraction must be between zero and one")
+    rng = random.Random(seed)
+    for subject in sorted({p.parent.name for p in retained if splits[p] == "train"}):
+        candidates = [p for p in sorted(retained) if splits[p] == "train" and p.parent.name == subject]
+        rng.shuffle(candidates)
+        count = min(len(candidates) - 1, max(1, round(len(candidates) * fraction)))
+        splits.update(dict.fromkeys(candidates[:count], "feedback"))
+    return splits
+
+
+def valid_intervals(valid, min_frames):
+    edges = np.flatnonzero(np.diff(np.r_[False, valid, False])).reshape(-1, 2)
+    return [(int(lo), int(hi)) for lo, hi in edges if hi - lo >= min_frames]
 
 
 def repair(array, valid, max_gap):
@@ -107,49 +114,81 @@ def repair(array, valid, max_gap):
 
 def preprocess(config):
     loc, data = paths(config), config["data"]
-    splits = split_files(loc["raw"], data, config["train"]["seed"])
+    splits = split_files(loc["raw"], data)
     dest = loc["processed"]
     manifest = dest / "manifest.json"
     if manifest.exists():
         raise FileExistsError(f"{manifest} exists. Use a new processed path to rebuild.")
     dest.mkdir(parents=True, exist_ok=True)
-    entries, rejected, seen, sums, squares, count = [], [], {}, np.zeros((17, 3)), np.zeros((17, 3)), 0
+    entries, rejected, seen, retained = [], [], {}, {}
+    policy = data.get("long_gap_policy", "reject")
+    minimum = data.get("min_segment_frames", 1)
+    if policy not in {"reject", "segment"} or minimum < 1:
+        raise ValueError("Expected a long-gap policy of reject or segment and a positive minimum")
     for path, split in splits.items():
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        key = path.relative_to(loc["raw"]).as_posix()
+        if digest in seen:
+            raise ValueError(f"Identical sequences: {key} and {seen[digest]}")
+        seen[digest] = key
         raw, acc, ori, pose = read_raw(path)
         for field in ("sampling_rate", "fps"):
             if field in raw and float(raw[field]) != data["fps"]:
                 raise ValueError(f"Sampling rate mismatch in {path}")
-        key = path.relative_to(loc["raw"]).as_posix()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest in seen:
-            raise ValueError(f"Identical sequences: {key} and {seen[digest]}")
-        seen[digest] = key
         trim = data["trim"]
         selection = slice(trim, -trim if trim else None)
         acc, ori, pose = (x[selection].copy() for x in (acc, ori, pose))
         before_acc, before_ori = np.isfinite(acc).all(-1), legal(ori)
+        measured = before_acc & before_ori
         repair(acc, before_acc, data["max_gap"])
         repair(ori, before_ori, data["max_gap"])
-        if not len(acc) or not (np.isfinite(acc).all() and legal(ori).all() and np.isfinite(pose).all()):
-            rejected.append({"file": key, "split": split, "reason": "unresolved invalid frames or empty crop"})
+        usable = (np.isfinite(acc).all(axis=(1, 2)) & legal(ori).all(1)
+                  & np.isfinite(pose).all(axis=(1, 2)))
+        spans = valid_intervals(usable, minimum) if policy == "segment" or usable.all() else []
+        if not spans:
+            rejected.append({"file": key, "split": split, "sha256": digest,
+                             "reason": "no qualifying valid interval", "cropped_frames": len(acc)})
             continue
-        name = f"{path.parent.name}_{path.stem}.npz"
-        np.savez(dest / name, acc=acc, ori=ori, pose=pose, measured=before_acc & before_ori)
-        entries.append({"file": name, "source": key, "sha256": digest, "split": split,
-                        "subject": path.parent.name, "frames": len(acc), "start_frame": trim})
-        if split == "train":
-            sums += acc.sum(0, dtype=np.float64)
-            squares += np.square(acc.astype(np.float64)).sum(0)
-            count += len(acc)
-    for split in splits.values():
+        rows = []
+        for lo, hi in spans:
+            name = f"{path.parent.name}_{path.stem}"
+            if (lo, hi) != (0, len(acc)):
+                name += f"_{lo + trim:06d}-{hi + trim:06d}"
+            name += ".npz"
+            np.savez(dest / name, acc=acc[lo:hi], ori=ori[lo:hi], pose=pose[lo:hi],
+                     measured=measured[lo:hi])
+            rows.append({"file": name, "source": key, "sha256": digest,
+                         "subject": path.parent.name, "frames": hi - lo,
+                         "start_frame": lo + trim, "stop_frame": hi + trim,
+                         "cropped_frames": len(acc), "protocol": path.stem.split("_")[0]})
+        retained[path] = rows
+
+    reserve_feedback(splits, retained, data["feedback_fraction"], config["train"]["seed"])
+    sums, squares, count = np.zeros((17, 3)), np.zeros((17, 3)), np.zeros((17, 1))
+    for path, rows in retained.items():
+        for row in rows:
+            row["split"] = splits[path]
+            entries.append(row)
+            if row["split"] == "train":
+                with np.load(dest / row["file"]) as item:
+                    acc = item["acc"].astype(np.float64)
+                    measured = item["measured"][..., None]
+                    sums += (acc * measured).sum(0)
+                    squares += (np.square(acc) * measured).sum(0)
+                    count += measured.sum(0)
+    for split in ("train", "feedback", "val", "test"):
         if not any(e["split"] == split for e in entries):
-            raise ValueError(f"All sequences rejected in {split}")
+            raise ValueError(f"No qualifying recordings in {split}")
+    if not count.all():
+        raise ValueError("Every sensor needs measured training frames for normalization")
     mean = sums / count
     std = np.sqrt(np.maximum(squares / count - mean ** 2, 1e-6))
-    write_json(manifest, {"sequences": entries, "rejected": rejected, "data": data,
+    write_json(manifest, {"schema": 2, "sequences": entries, "rejected": rejected, "data": data,
                           "sensor_indices": sensor_config(config)["indices"],
+                          "normalization_counts": count[:, 0].astype(int).tolist(),
                           "mean": mean.tolist(), "std": std.tolist()})
-    print(f"Prepared {len(entries)} sequences, rejected {len(rejected)}. Manifest: {manifest}")
+    print(f"Prepared {len(entries)} intervals from {len(retained)} records, "
+          f"rejected {len(rejected)} records. Manifest: {manifest}")
 
 
 def load_manifest(config):
@@ -157,6 +196,25 @@ def load_manifest(config):
     result = json.loads(path.read_text(encoding="utf-8"))
     if result["data"] != config["data"] or result["sensor_indices"] != sensor_config(config)["indices"]:
         raise ValueError("Dataset manifest and configuration differ")
+    intervals = {}
+    names = set()
+    for row in result["sequences"]:
+        expected = "train" if row["split"] == "feedback" else row["split"]
+        if expected not in ("train", "val", "test") or row["subject"] not in config["data"][expected]:
+            raise ValueError("Dataset manifest contains an invalid subject split")
+        if row["file"] in names or Path(row["file"]).name != row["file"] or row["frames"] < 1:
+            raise ValueError("Dataset manifest contains a duplicate or invalid interval")
+        names.add(row["file"])
+        identity = (row["source"], row["split"])
+        stored_identity, spans = intervals.setdefault(row["sha256"], (identity, []))
+        if stored_identity != identity:
+            raise ValueError("A recording occurs in multiple source or split groups")
+        first = row["start_frame"]
+        spans.append((first, first + row["frames"]))
+    for _, spans in intervals.values():
+        spans.sort()
+        if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+            raise ValueError("Manifest intervals overlap within a recording")
     return result
 
 

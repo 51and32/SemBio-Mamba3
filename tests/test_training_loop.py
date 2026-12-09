@@ -17,14 +17,16 @@ def test_ddpg_transitions_require_real_optimizer_steps(tmp_path):
     stage.name="ddpg"
     stage.ex=SimpleNamespace(device=torch.device("cpu"),run=tmp_path,batch=lambda x:x)
     stage.model=torch.nn.ModuleDict({"generator":torch.nn.Linear(2,6)})
-    stage.rl=DDPG(cfg["rl"],stage.ex.device)
+    stage.rl=DDPG(cfg["rl"],stage.ex.device,size=36)
     stage.weights=torch.ones(6)
-    stage.feedback_reference=stage.current=None
+    stage.feedback_reference=stage.current=stage.previous=None
+    stage.control_weights=stage.weights
     snapshots=[]
     def feedback():
         snapshots.append(stage.model["generator"].weight.detach().clone())
         score=stage.model["generator"](torch.ones(1,2)).square().mean().detach()
-        return torch.ones(5)+score
+        return {"metrics":torch.ones(5)+score, "losses":torch.ones(6)+score,
+                "positions":torch.ones(6,2)+score}
     def reconstruction(batch, observed, weights):
         value=stage.model["generator"](torch.ones(len(observed),2))
         return (value.square()*weights).mean(), {}

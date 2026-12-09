@@ -1,6 +1,6 @@
 extends: main.yaml
 paths: {processed: data/processed/debug, raw: data/debug/DIP_IMU, run: runs/debug}
-data: {window: 16, stride: 8, semantic_window: 4, trim: 0}
+data: {window: 16, stride: 8, semantic_window: 4, trim: 0, min_segment_frames: 8}
 model:
   backend: debug-gru
   base: 16

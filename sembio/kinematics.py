@@ -8,6 +8,7 @@ from torch import nn
 from .config import paths
 from .generator import PARENTS
 from .rotation import axis_to_matrix, geodesic, matrix_to_axis
+from .smpl import legacy_smpl_numpy
 
 
 def fk(local, rest):
@@ -53,7 +54,7 @@ def intrinsic_xyz_penalty(rotation, lower, upper):
 
 
 class Biomechanics(nn.Module):
-    def __init__(self, config, joints):
+    def __init__(self, config, joints, training_sources=None, indices=None):
         super().__init__()
         self.joints = joints
         self.fps = config["data"]["fps"]
@@ -72,6 +73,22 @@ class Biomechanics(nn.Module):
                     raise ValueError(f"Invalid calibration field {key}")
                 self.register_buffer(key, tensor)
             validate_rotations(self.mount_R)
+            self.acceleration_scale = float(d.get("acceleration_scale_to_mps2", 1.0))
+            if not np.isfinite(self.acceleration_scale) or self.acceleration_scale <= 0:
+                raise ValueError("Expected a positive calibration acceleration scale")
+            if config["loss"].get("require_gradient_calibration") and training_sources is not None:
+                if (set(d.get("train_sequence_hashes", ())) != set(training_sources)
+                        or d.get("sensor_indices") != indices
+                        or self.acceleration_scale != config["data"].get("acceleration_scale_to_mps2", 1.0)):
+                    raise ValueError("Refit calibration against the current training split and sensor configuration")
+            if "coordination" in d:
+                prior = d["coordination"]
+                for name in ("coord_mean", "coord_spread", "coord_available"):
+                    tensor = torch.as_tensor(prior[name], dtype=torch.float32)
+                    if tensor.shape != (4, len(prior["lags"]), 6, 6) or not tensor.isfinite().all():
+                        raise ValueError(f"Invalid calibration field {name}")
+                    self.register_buffer(name, tensor)
+                self.coord_lags = tuple(prior["lags"])
         self.limits = []
         self.euler_limits = set()
         if self.cfg["use_joint_constraint"]:
@@ -99,7 +116,25 @@ class Biomechanics(nn.Module):
             if not self.limits or not all(0 < j < 24 for j in self.limits):
                 raise ValueError("Provide explicit sourced non-root joint limits")
 
-    def losses(self, local, true_pose, acc, ori, observed, valid):
+    def virtual_signals(self, local):
+        rot, pos = fk(local, self.rest_joints_m)
+        rot, pos = rot[..., self.joints, :, :], pos[..., self.joints, :]
+        return rot @ self.mount_R, pos + (rot @ self.offset_m[..., None]).squeeze(-1)
+
+    def residual(self, local, acc, ori, observed, measured):
+        virtual_ori, virtual_pos = self.virtual_signals(local)
+        missing = ~observed
+        target = measured & missing[:, None]
+        angular = geodesic(virtual_ori, ori)[target]
+        accel = acc * self.acceleration_scale
+        delta = (accel*missing[:, None, :, None]).sum(2, keepdim=True) - accel
+        displacement = (virtual_pos*missing[:, None, :, None]).sum(2, keepdim=True) - virtual_pos
+        diff = acceleration(displacement, self.fps) - delta[:, 2:-2]
+        supported = measured[:, :-4] & measured[:, 2:-2] & measured[:, 4:]
+        pair = supported & (supported & missing[:, None]).any(-1, keepdim=True) & observed[:, None]
+        return angular, diff[pair]
+
+    def losses(self, local, true_pose, acc, ori, observed, valid, measured=None):
         aux = geodesic(local,axis_to_matrix(true_pose))[valid].mean()
         joint, kin = aux*0, aux*0
         if self.limits:
@@ -117,18 +152,12 @@ class Biomechanics(nn.Module):
                     penalties.append(((rotation_vector-hi).relu().square() + (lo-rotation_vector).relu().square()).mean())
             joint = torch.stack(penalties).mean()
         if self.cfg["use_kinematic_constraint"]:
-            rot, pos = fk(local, self.rest_joints_m)
-            rot, pos = rot[:,:,self.joints], pos[:,:,self.joints]
-            virtual_ori = rot @ self.mount_R
-            virtual_pos = pos + (rot @ self.offset_m[...,None]).squeeze(-1)
-            missing = ~observed
-            angular = geodesic(virtual_ori,ori)[valid[...,None] & missing[:,None]].mean()
-            delta = (acc*missing[:,None,:,None]).sum(2,keepdim=True) - acc
-            displacement = (virtual_pos*missing[:,None,:,None]).sum(2,keepdim=True) - virtual_pos
-            diff = acceleration(displacement, self.fps) - delta[:,2:-2]
-            pair = valid[:,4:,None] & observed[:,None]
-            relative = torch.nn.functional.smooth_l1_loss(diff[pair]/9.81, torch.zeros_like(diff[pair])) if pair.any() else angular*0
-            kin = angular + relative
+            available = valid[..., None] if measured is None else valid[..., None] & measured
+            available = available.expand(acc.shape[:-1])
+            angular, offsets = self.residual(local, acc, ori, observed, available)
+            angle_loss = angular.mean() if angular.numel() else aux*0
+            relative = torch.nn.functional.smooth_l1_loss(offsets/9.81, torch.zeros_like(offsets)) if offsets.numel() else aux*0
+            kin = angle_loss + relative
         return joint, kin, aux
 
 
@@ -142,12 +171,12 @@ def validate_rotations(matrix):
 
 def load_smpl_rest(path):
     import pickle
-    with path.open("rb") as stream:
+    with legacy_smpl_numpy(), path.open("rb") as stream:
         record = pickle.load(stream, encoding="latin1")
-    rest = record.get("J")
-    if rest is None:
-        rest = record["J_regressor"] @ np.asarray(record["v_template"])
-    rest = torch.as_tensor(np.asarray(rest).copy(), dtype=torch.float32)
+        rest = record.get("J")
+        if rest is None:
+            rest = record["J_regressor"] @ np.asarray(record["v_template"])
+        rest = torch.as_tensor(np.asarray(rest).copy(), dtype=torch.float32)
     if rest.shape != (24,3):
         raise ValueError("Expected neutral-rest SMPL joint positions [24,3]")
     return rest

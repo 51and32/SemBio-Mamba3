@@ -1,10 +1,10 @@
 paths:
   raw: data/raw/DIP_IMU
-  processed: data/processed/main
-  run: runs/main
+  processed: data/processed/main_v2
+  run: runs/main_v2
   smpl: assets/smpl/SMPL_male.pkl
   sensors: configs/sensor_config.yaml
-  calibration: assets/calibration/dipimu.json
+  calibration: data/processed/main_v2/calibration.json
 data:
   fps: 60
   window: 240
@@ -12,6 +12,11 @@ data:
   semantic_window: 30
   trim: 6
   max_gap: 4
+  long_gap_policy: segment
+  min_segment_frames: 120
+  acceleration_unit: archive_units
+  acceleration_scale_to_mps2: 1.0
+  calibration_source: "DIP paper section 4.2 describes gravity removal and common SMPL coordinates. Scale 1.0 is a provisional archive assumption, not a measured conversion."
   feedback_fraction: 0.2
   train: [s_01, s_02, s_03, s_04, s_05, s_06, s_07]
   val: [s_08]
@@ -55,6 +60,7 @@ train:
 loss:
   weights: [1.0, 1.0, 0.4, 0.1, 0.2, 0.1]
   auxiliary: 0.5
+  require_gradient_calibration: true
 rl:
   steps: 10
   warmup_replay: 8
@@ -72,6 +78,9 @@ rl:
   pose_weight: 0.3
   penalty: 1.0
   tolerance: 0.05
+  normalization_floor: 0.01
+runtime:
+  inference_windows: 8
 pose:
   transpose:
     root: external/TransPose

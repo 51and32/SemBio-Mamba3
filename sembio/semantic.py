@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from .labels import VOCAB
+from .labels import VOCAB, WINDOW_TOKENS
 from .temporal import Temporal, pool_windows
 
 
@@ -10,8 +10,8 @@ class TextEncoder(nn.Module):
     def __init__(self, config):
         super().__init__()
         dim = config["dim"]
-        self.embedding = nn.Embedding(len(VOCAB), dim)
-        self.position = nn.Parameter(torch.randn(5, dim)*0.02)
+        self.embedding = nn.Embedding(len(VOCAB), dim, padding_idx=0)
+        self.position = nn.Parameter(torch.randn(WINDOW_TOKENS, dim)*0.02)
         layer = nn.TransformerEncoderLayer(dim, config["heads"], dim*4, config["dropout"], batch_first=True)
         self.encoder = nn.TransformerEncoder(layer, config["layers"], enable_nested_tensor=False)
         self.projection = nn.Linear(dim, dim)
@@ -21,7 +21,11 @@ class TextEncoder(nn.Module):
         # Encode repeated strings just once per call, including frame-level structured phrases.
         unique, idx = tokens.reshape(-1, length).unique(dim=0, return_inverse=True)
         encoded = self.embedding(unique) + self.position[:length]
-        pooled = self.projection(self.encoder(encoded).mean(1))
+        valid = unique.ne(0)
+        attention = valid.clone()
+        attention[:, 0] = True
+        hidden = self.encoder(encoded, src_key_padding_mask=~attention)
+        pooled = self.projection((hidden * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1))
         return pooled[idx].reshape(*shape, -1)
 
     def levels(self, batch):

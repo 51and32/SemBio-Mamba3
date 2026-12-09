@@ -1,6 +1,6 @@
 # DIP-IMU 生物力学校准
 
-主配置读取 `assets/calibration/dipimu.json`。文件沿用安装标定候选的 24 个关节位置、六路安装旋转和偏移，新增 9 项关节活动范围软约束。传感器安装拟合使用 17 段梯度训练记录。关节范围依据公开资料设定。两段 s_08 仅用于检验，测试集未进入标定或检验。
+新版主配置从 data/processed/main_v2/calibration.json 读取传感器和语义协调校准。预处理与语义就绪后，使用 python scripts/fit_virtual_mounts.py --config configs/main.yaml --for-experiment 从梯度训练区间重新拟合，并记录原始文件哈希和加速度尺度。该比例沿用 1.0 的归档假设。原 assets/calibration/dipimu.json 对应旧数据协议，供对照旧实验。
 
 | 部位 | SMPL 编号 | 约束依据和处理 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@
 
 资料来源见 [OpenSim Rajagopal2016](https://github.com/opensim-org/opensim-models/blob/master/Models/Rajagopal/Rajagopal2016.osim)、[SKEL 活动范围](https://github.com/MarilynKeller/SKEL/blob/master/skel/kin_skel.py)、[SMPLify-X 屈伸方向](https://github.com/vchoutas/smplify-x/blob/master/smplifyx/prior.py)、[无症状膝过伸研究预印本](https://doi.org/10.1101/2020.07.02.20144741)和[健康肘影像研究](https://pmc.ncbi.nlm.nih.gov/articles/PMC11535235/)。
 
-## 验证结果
+## 旧协议校准参考验证
 
 CPU 验证加载了正式文件的全部 9 个关节。检查了肩关节的常规角度、等价旋转分支和奇异位置，并完成关节、运动学、辅助姿态损失的前后向。两段已处理的真实验证记录有以下关节出现软约束惩罚。占比以每个关节的全部帧为分母。
 
@@ -25,7 +25,7 @@ CPU 验证加载了正式文件的全部 9 个关节。检查了肩关节的常�
 
 s_08_04 中左、右肩的平均惩罚分别约 0.000855 和 0.001953 rad²。肩部越界需要结合 SMPL 参考拟合质量和零位近似解释。该检查验证代码及先验在这两段录制上的行为，正式训练对重建性能的影响仍需实验。
 
-## 从候选文件复现
+## 旧协议从候选文件复现
 
 从工程根目录运行。生成阶段使用 NumPy、SciPy 和已有的 `assets/calibration/dipimu.candidate.json`。
 

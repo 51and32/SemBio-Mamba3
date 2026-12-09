@@ -1,15 +1,19 @@
 import hashlib
 import json
 import math
+import platform
+import subprocess
+import sys
 import random
 from time import perf_counter
+from importlib.metadata import PackageNotFoundError, version
 
 import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from .config import cli, paths, write_json
+from .config import ROOT, cli, paths, write_json
 from .data import Windows
 from .ddpg import DDPG, reward
 from .kinematics import Biomechanics
@@ -28,6 +32,62 @@ def save(path, state):
     tmp = path.with_suffix(".tmp")
     torch.save(state,tmp)
     tmp.replace(path)
+
+
+def file_digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def experiment_inputs(config, name, ex):
+    loc = paths(config)
+    split = {"train", "val", "feedback"} if name == "ddpg" else {"train", "val"}
+    files = [loc["processed"]/"manifest.json", loc["sensors"]]
+    use_labels = name in ("semantic", "distillation")
+    for row in ex.manifest["sequences"]:
+        if row["split"] not in split:
+            continue
+        item = loc["processed"]/row["file"]
+        files.append(item)
+        if use_labels:
+            label = loc["processed"]/"semantic"/item.name
+            files.extend((label, label.with_suffix(".jsonl")))
+    if use_labels:
+        files.append(loc["processed"]/"semantic/vocabulary.json")
+    if name == "distillation":
+        files.append(ex.run/FILES["semantic"])
+    if name in ("generator", "ddpg"):
+        files.append(ex.run/FILES["baseline" if name == "generator" else "generator"])
+        if config["model"]["use_semantic"]:
+            files.append(ex.run/FILES["distillation"])
+        if config["model"]["use_biomechanical_constraint"] and any(
+                config["model"][key] for key in ("use_joint_constraint", "use_kinematic_constraint")):
+            files.append(loc["calibration"])
+    if name == "ddpg":
+        files.extend((loc["smpl"], ROOT/config["pose"]["transpose"]["weights"]))
+    return {str(path): file_digest(path) for path in files}
+
+
+def runtime_record(device):
+    try:
+        revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+                                  capture_output=True, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        revision = None
+    dependencies = {}
+    for package in ("mamba-ssm", "triton", "tilelang", "numpy", "scipy", "chumpy", "PyYAML"):
+        try:
+            dependencies[package] = version(package)
+        except PackageNotFoundError:
+            dependencies[package] = None
+    return {"revision":revision, "platform":platform.platform(), "python":sys.version,
+            "dependencies":dependencies,
+            "torch":str(torch.__version__), "torch_cuda":torch.version.cuda,
+            "gpu":torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+            "gpu_bytes":torch.cuda.get_device_properties(device).total_memory if device.type == "cuda" else None}
 
 
 class Stage:
@@ -53,7 +113,8 @@ class Stage:
                 if not m['use_biomechanical_constraint']:
                     switches = dict(m, use_joint_constraint=False, use_kinematic_constraint=False)
                     constraint_cfg = dict(config, model=switches)
-                self.biomech = Biomechanics(constraint_cfg,ex.joints).to(ex.device)
+                gradient_sources = {r["sha256"] for r in ex.manifest["sequences"] if r["split"] == "train"}
+                self.biomech = Biomechanics(constraint_cfg, ex.joints, gradient_sources, ex.indices).to(ex.device)
                 ex.load_semantics()
                 source = ex.run/FILES["baseline" if name=="generator" else "generator"]
                 state = torch.load(source,map_location=ex.device,weights_only=True)
@@ -63,12 +124,13 @@ class Stage:
                     raise ValueError('DDPG is disabled in this configuration')
                 if not m['use_biomechanical_constraint'] or not all(m[key] for key in ('use_joint_constraint','use_kinematic_constraint','use_coordination_constraint')):
                     raise ValueError('Six-weight DDPG requires all six active losses')
-                self.rl = DDPG(config['rl'],ex.device)
+                self.rl = DDPG(config['rl'], ex.device, size=36)
                 self.pose = TransPoseAdapter(config,ex.device)
                 self.feedback_rows = [r for r in ex.manifest["sequences"] if r["split"]=="feedback"]
         self.model.to(ex.device)
         self.weights = torch.tensor(config["loss"]["weights"],device=ex.device)
-        self.feedback_reference = self.current = self.val_reference = None
+        self.feedback_reference = self.current = self.previous = self.val_reference = None
+        self.control_weights = self.weights
 
     def mask(self, n, offset):
         failed = (torch.arange(n,device=self.ex.device) + offset) % 6
@@ -113,34 +175,60 @@ class Stage:
     def feedback(self):
         model = self.model["generator"]
         model.eval()
-        values = []
-        for row in self.feedback_rows:
-            if row["split"]!="feedback":
-                raise RuntimeError("Reward split isolation violated")
-            with np.load(paths(self.cfg)["processed"]/row["file"]) as item:
-                a,r = (torch.tensor(item[k][:,self.ex.indices],device=self.ex.device) for k in ("acc","ori"))
-                measured = torch.tensor(item["measured"][:,self.ex.indices],device=self.ex.device)
-                target = axis_to_matrix(torch.tensor(item["pose"],device=self.ex.device))
-            for failed in range(6):
-                pa,pr = self.ex.reconstruct(model,a,r,failed)
-                mask = measured[:,failed]
-                if not mask.any():
-                    continue
-                error = pa[mask,failed]-a[mask,failed]
-                angle = geodesic(pr[mask,failed],r[mask,failed]).mean()
-                a0,a1 = pa[mask,failed],a[mask,failed]
-                waveform = 1-torch.nn.functional.cosine_similarity(a0-a0.mean(0),a1-a1.mean(0),dim=0).mean()
-                pose = self.pose.predict(pa,pr)
-                values.append(torch.cat((torch.stack((error.abs().mean(),angle,waveform)),
-                                         reward_pose_metrics(pose,target,self.pose.rest))))
-        model.train()
-        if not values:
-            raise ValueError("Empty DDPG feedback")
-        return torch.stack(values).mean(0)
+        gathered = [[] for _ in range(6)]
+        loss_terms = []
+        ex = self.ex
+        try:
+            for row in self.feedback_rows:
+                if row["split"] != "feedback":
+                    raise RuntimeError("Reward split isolation violated")
+                with np.load(paths(self.cfg)["processed"]/row["file"]) as item:
+                    features = {k: torch.as_tensor(item[k][:, ex.indices], device=ex.device)
+                                for k in ("acc", "ori", "measured")}
+                    features["pose"] = torch.as_tensor(item["pose"], device=ex.device)
+                a, r, measured = (features[k] for k in ("acc", "ori", "measured"))
+                target_pose = axis_to_matrix(features["pose"])
+                for failed in range(6):
+                    mask = measured[:, failed]
+                    if not mask.any():
+                        continue
 
-    def state(self, metrics, weights):
-        return torch.cat((metrics/self.feedback_reference.clamp_min(1e-6),
-                          weights/self.weights.clamp_min(1e-6))).clone()
+                    def collect_terms(spans, pred, semantic, observed, valid):
+                        target = {key: torch.stack([value[lo:hi] for lo, hi in spans])
+                                  for key, value in features.items()}
+                        target["valid"] = valid
+                        terms, _ = reconstruction(pred, target, observed, ex.mean[ex.indices],
+                                                  ex.std[ex.indices], self.biomech, semantic, coord=True)
+                        loss_terms.append(terms)
+
+                    pa, pr = ex.reconstruct(model, a, r, failed, on_windows=collect_terms)
+                    a0, a1 = pa[mask, failed], a[mask, failed]
+                    angle = geodesic(pr[mask, failed], r[mask, failed]).mean()
+                    waveform = 1-torch.nn.functional.cosine_similarity(a0-a0.mean(0), a1-a1.mean(0), dim=0).mean()
+                    pose = self.pose.predict(pa, pr)
+                    gathered[failed].append(torch.cat((torch.stack(((a0-a1).abs().mean(), angle, waveform)),
+                                                       reward_pose_metrics(pose, target_pose, self.pose.rest))))
+        finally:
+            model.train()
+        if not all(gathered) or not loss_terms:
+            raise ValueError("DDPG feedback requires measured targets for each of the six failure positions")
+        positions = torch.stack([torch.stack(rows).mean(0) for rows in gathered])
+        result = {"metrics": positions.mean(0), "positions": positions[:, :2],
+                  "losses": torch.stack(loss_terms).mean(0)}
+        if not all(values.isfinite().all() for values in result.values()):
+            raise FloatingPointError("Nonfinite DDPG feedback")
+        return result
+
+    def state(self, feedback, previous, weights, progress):
+        floor = self.cfg["rl"].get("normalization_floor", 0.01)
+        ref = self.feedback_reference
+        scale = ref["losses"].clamp_min(floor)
+        return torch.cat((feedback["metrics"]/ref["metrics"].clamp_min(floor),
+                          feedback["losses"]/scale,
+                          (feedback["losses"]-previous["losses"])/scale,
+                          weights/self.weights.clamp_min(floor),
+                          (feedback["positions"]/ref["positions"].clamp_min(floor)).flatten(),
+                          weights.new_tensor([progress])))
 
     def epoch(self, loader, epoch, optimizer=None, stop_after=None):
         training = optimizer is not None
@@ -151,24 +239,40 @@ class Stage:
         accumulation = cfg["accumulation"]
         interval = self.cfg["rl"]["steps"]
         do_rl = self.rl is not None and training
-        weights = self.weights
+        weights = self.control_weights if do_rl else self.weights
         if self.name=="generator" and training:
             weights = weights.clone()
             weights[3:] *= min(1.,(epoch+1)/max(1,cfg["warmup"]))
         state = None
+        total_epochs = cfg["epochs"][self.name]
+        epoch_updates = math.ceil(len(loader)/accumulation)
+        if training and hasattr(loader, "dataset"):
+            rng = torch.Generator().manual_seed(cfg["seed"] + epoch)
+            blocks = math.ceil(len(loader.dataset)/6)
+            failures = torch.rand(blocks, 6, generator=rng).argsort(1).flatten().to(self.ex.device)
+            offset = 0
+        else:
+            failures = None
         if training:
             optimizer.zero_grad(set_to_none=True)
         for i,raw in enumerate(loader):
             if do_rl and state is None:
                 if self.feedback_reference is None:
                     # Clone outside inference mode before using the state in differentiable policy updates.
-                    self.current = self.feedback_reference = self.feedback().clone()
-                state = self.state(self.current,weights)
+                    first = {k: v.clone() for k, v in self.feedback().items()}
+                    self.current = self.previous = self.feedback_reference = first
+                progress = (epoch + updates/epoch_updates)/total_epochs
+                state = self.state(self.current, self.previous, weights, progress)
                 action = self.rl.act(state)
                 weights = self.rl.weights(action,self.weights)
             batch = self.ex.batch(raw)
             n = len(batch["valid"])
-            choices = [self.mask(n,offset)] if training or self.name=="semantic" else [self.mask(n,k) for k in range(6)]
+            if training and failures is not None:
+                choices = [torch.arange(6, device=self.ex.device)[None] != failures[offset:offset+n, None]]
+            elif training or self.name == "semantic":
+                choices = [self.mask(n, offset)]
+            else:
+                choices = [self.mask(n,k) for k in range(6)]
             offset += n
             for observed in choices:
                 with torch.set_grad_enabled(training):
@@ -189,13 +293,18 @@ class Stage:
                 updates += 1
                 end = i+1==len(loader) or updates==stop_after
                 if do_rl and (updates % interval==0 or end):
-                    after = self.feedback().clone()
-                    value = reward(self.current,after,self.feedback_reference,self.cfg["rl"])
-                    rl_stats = self.rl.observe(state,action,value,self.state(after,weights),end)
+                    after = {k: v.clone() for k, v in self.feedback().items()}
+                    value = reward(self.current["metrics"], after["metrics"], self.feedback_reference["metrics"],
+                                   self.cfg["rl"], after["positions"], self.feedback_reference["positions"])
+                    progress = (epoch + updates/epoch_updates)/total_epochs
+                    terminal = epoch+1 == total_epochs and i+1 == len(loader)
+                    next_state = self.state(after, self.current, weights, progress)
+                    rl_stats = self.rl.observe(state, action, value, next_state, terminal)
                     with (self.ex.run/"ddpg_transitions.jsonl").open("a",encoding="utf-8") as stream:
                         stream.write(json.dumps({"epoch":epoch,"step":updates,"reward":float(value),
-                                                 "weights":weights.tolist(),"errors":after.tolist(),**rl_stats})+"\n")
-                    self.current,state = after,None
+                                                 "weights":weights.tolist(),
+                                                 "feedback":{k:v.tolist() for k,v in after.items()},**rl_stats})+"\n")
+                    self.previous, self.current, self.control_weights, state = self.current, after, weights, None
                 if updates==stop_after:
                     break
         return {key:value/count for key,value in total.items()}, updates
@@ -231,11 +340,14 @@ def execute(config,name,resume=False,profile=False):
 
     schedule = torch.optim.lr_scheduler.LambdaLR(opt,multiplier)
     begin,best,stale = 0,float("inf"),0
-    provenance = hashlib.sha256(json.dumps(ex.manifest,sort_keys=True).encode()).hexdigest()
+    inputs = experiment_inputs(config, name, ex) if not profile else {}
+    provenance = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    if not profile:
+        metadata = {"inputs":inputs, "sha256":provenance, "runtime":runtime_record(device)}
     if resume:
         state = torch.load(latest,map_location="cpu",weights_only=True)
         if state["config"]!=config or state["manifest"]!=provenance:
-            raise ValueError("Resume configuration or manifest changed")
+            raise ValueError("Resume configuration or an input artifact changed")
         stage.model.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         schedule.load_state_dict(state["schedule"])
@@ -246,14 +358,16 @@ def execute(config,name,resume=False,profile=False):
             torch.cuda.set_rng_state_all(state["cuda_rng"])
         if stage.rl is not None:
             stage.rl.load_state_dict(state["rl"])
-            stage.feedback_reference = state["feedback_reference"].to(device)
-            stage.current = state["current"].to(device)
+            for key in ("feedback_reference", "current", "previous"):
+                setattr(stage, key, {k: v.to(device) for k, v in state[key].items()})
+            stage.control_weights = state["control_weights"].to(device)
             stage.val_reference = state["val_reference"]
     if stage.rl is not None and stage.val_reference is None:
         reference,_ = stage.epoch(val,0)
         stage.val_reference = [reference["physical_mae"],reference["orientation_rad"]]
     if not profile:
         write_json(run/f"{name}_config.json",config)
+        write_json(run/f"{name}_provenance.json",metadata)
     for epoch in range(begin,epochs):
         if device.type=="cuda":
             torch.cuda.reset_peak_memory_stats()
@@ -274,7 +388,13 @@ def execute(config,name,resume=False,profile=False):
         weights = {key: module.state_dict() for key,module in stage.model.items()}
         if chosen:
             best,stale = candidate,0
+            if name == "distillation":
+                with torch.no_grad():
+                    tokens = torch.arange(1, 5, device=device)[:, None]
+                    weights["global_prototypes"] = stage.teacher(tokens).detach()
             save(best_path,weights)
+            if not labels:
+                save(best_path.with_suffix(".inference.pt"), ex.deployment(stage.model["generator"]))
             if name=="semantic":
                 save(run/"imu_semantic_encoder.pt",{"imu":weights["imu"]})
             if name=="ddpg":
@@ -295,13 +415,23 @@ def execute(config,name,resume=False,profile=False):
                  "config":config,"manifest":provenance,"epoch":epoch,"best":best,"stale":stale}
         if stage.rl is not None:
             state.update(rl=stage.rl.state_dict(),feedback_reference=stage.feedback_reference,
-                         current=stage.current,val_reference=stage.val_reference)
+                         current=stage.current, previous=stage.previous, control_weights=stage.control_weights,
+                         val_reference=stage.val_reference)
             save(run/"ddpg_training_state.pt",state)
         save(latest,state)
         if stale>=t["patience"]:
             break
-    if not best_path.exists():
+    if name != "ddpg" and not best_path.exists():
         raise RuntimeError(f"No {name} checkpoint passed validation selection")
+    if name == "ddpg" and not math.isfinite(best):
+        fixed = torch.load(run/FILES["generator"], map_location=device, weights_only=True)
+        stage.model["generator"].load_state_dict(fixed["generator"])
+        save(best_path, fixed)
+        save(best_path.with_suffix(".inference.pt"), ex.deployment(stage.model["generator"]))
+        write_json(run/"ddpg_selection.json", {"selected": "fixed_weight_generator",
+                                                "reason": "No DDPG candidate passed validation"})
+    elif name == "ddpg":
+        write_json(run/"ddpg_selection.json", {"selected": "ddpg", "validation_score": best})
 
 
 def command(name):

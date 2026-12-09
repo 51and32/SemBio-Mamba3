@@ -7,10 +7,14 @@ from torch import nn
 import torch.nn.functional as F
 
 
-def reward(before, after, reference, config):
-    scale = reference.clamp_min(1e-6)
+def reward(before, after, reference, config, after_positions=None, reference_positions=None):
+    scale = reference.clamp_min(config.get("normalization_floor", 0.01))
     improvement = (before - after) / scale
-    degradation = ((after[:2]/scale[:2])-1-config["tolerance"]).relu().sum()
+    degradation = ((after[:2]-reference[:2])/scale[:2]-config["tolerance"]).relu().sum()
+    if after_positions is not None:
+        position_scale = reference_positions.clamp_min(config.get("normalization_floor", 0.01))
+        degeneration = (after_positions-reference_positions)/position_scale
+        degradation = degradation + (degeneration-config["tolerance"]).relu().mean()
     return (config["signal_weight"]*improvement[:3].mean()
             + config["pose_weight"]*improvement[3:].mean() - config["penalty"]*degradation)
 

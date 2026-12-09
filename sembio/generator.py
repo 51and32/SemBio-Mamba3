@@ -18,7 +18,9 @@ def topology(joints):
             chain.append(node)
             node = PARENTS[node]
         ancestry.append(chain)
-    return torch.tensor([[-len(set(a)^set(b))/4 for b in ancestry] for a in ancestry])
+    symmetry = {frozenset(pair) for pair in ((18, 19), (4, 5))}
+    return torch.tensor([[-len(set(a) ^ set(b))/4 + 0.5*(frozenset((i, j)) in symmetry)
+                          for j, b in zip(joints, ancestry)] for i, a in zip(joints, ancestry)])
 
 
 def pack(acc, ori, observed, mean, std):
@@ -35,6 +37,7 @@ class Graph(nn.Module):
         self.cfg = config
         self.h = config["heads"]
         self.qkv = nn.Linear(width, width*3)
+        self.source_scales = nn.Parameter(torch.zeros(3))
         self.out = nn.Linear(width, width)
         self.norm = nn.LayerNorm(width)
         self.dropout = nn.Dropout(config["dropout"])
@@ -43,13 +46,14 @@ class Graph(nn.Module):
     def forward(self, x, visible, semantic):
         q,k,v = (z.unflatten(-1, (self.h,-1)).transpose(2,3) for z in self.qkv(x).chunk(3, -1))
         logits = x.new_zeros(*q.shape[:-1], x.shape[2])
+        scales = 2 * self.source_scales.sigmoid()
         if self.cfg["use_signal_graph"]:
-            logits = logits + (q @ k.transpose(-1,-2))/math.sqrt(q.shape[-1])
+            logits = logits + scales[0] * (q @ k.transpose(-1,-2))/math.sqrt(q.shape[-1])
         if self.cfg["use_static_graph"]:
-            logits = logits + self.prior
+            logits = logits + scales[1] * self.prior
         if self.cfg["use_semantic_graph"] and semantic is not None:
             s = F.normalize(semantic, dim=-1)
-            logits = logits + (s @ s.transpose(-1,-2))[:,:,None]
+            logits = logits + scales[2] * (s @ s.transpose(-1,-2))[:,:,None]
         adjacency = logits.masked_fill(~visible[:,None,None,None,:], -torch.inf).softmax(-1)
         update = (self.dropout(adjacency).to(v.dtype) @ v).transpose(2,3).flatten(-2)
         return self.norm(x + self.out(update)), adjacency
@@ -105,11 +109,19 @@ class Generator(nn.Module):
         self.acc, self.ori = nn.Linear(c,3), nn.Linear(c,6)
         if full and config["use_graph"]:
             self.graph = Graph(c, config, joints)
+            if config["use_semantic_graph"] and config["use_window_semantic"] and config["use_frame_semantic"]:
+                self.graph_semantic_mix = nn.Linear(config["dim"], 1)
         if full and config["use_static_semantic"]:
-            self.static = nn.Linear(config["dim"], c)
+            anatomical = [[joint in (4,18), joint in (5,19), joint in (0,15),
+                           joint in (18,19), joint in (4,5), joint == 15, joint == 0]
+                          for joint in joints]
+            self.register_buffer("anatomical", torch.tensor(anatomical, dtype=torch.float32))
+            self.static = nn.Linear(len(anatomical[0]), c)
         if full and config["use_cross_attention"]:
             if config["use_global_semantic"]:
-                self.condition = nn.Linear(config["dim"], 8*c)
+                self.global_projection = nn.Linear(config["dim"], 3*4*c)
+                self.global_attention = nn.MultiheadAttention(4*c, config["heads"], batch_first=True,
+                                                              dropout=config["dropout"])
             if config["use_window_semantic"]:
                 self.window_enc, self.window_dec = WindowAttention(2*c,config), WindowAttention(2*c,config)
             if config["use_frame_semantic"]:
@@ -123,10 +135,19 @@ class Generator(nn.Module):
         x = x + self.fusion((x*visible).sum(2,keepdim=True)/visible.sum(2,keepdim=True))
         adjacency = None
         confidence = semantic["confidence"][...,None] if semantic is not None else None
-        if semantic is not None and hasattr(self, "static"):
-            x = x + self.static(semantic["static"])[None,None]
+        if hasattr(self, "static"):
+            x = x + self.static(self.anatomical)[None,None]
         if hasattr(self,"graph"):
-            local = None if semantic is None or not self.cfg["use_window_semantic"] else semantic["window_aligned"]
+            local = None
+            if semantic is not None and self.cfg["use_semantic_graph"]:
+                if hasattr(self, "graph_semantic_mix"):
+                    ratio = self.graph_semantic_mix(semantic["global"]).sigmoid()[:, None, None]
+                    local = ratio*F.normalize(semantic["window_aligned"],dim=-1) + (
+                        1-ratio)*F.normalize(semantic["frame"],dim=-1)
+                elif self.cfg["use_window_semantic"]:
+                    local = semantic["window_aligned"]
+                elif self.cfg["use_frame_semantic"]:
+                    local = semantic["frame"]
             x, adjacency = self.graph(x, observed, local)
         length = valid.sum(1)
         e1 = self.e1(x,length)
@@ -134,9 +155,12 @@ class Generator(nn.Module):
         if semantic is not None and hasattr(self,"window_enc"):
             e2 = e2 + confidence[:,::2]*self.window_enc(e2,semantic)
         e3 = self.e3(self.down2(e2[:,::2]),(length+3)//4)
-        if semantic is not None and hasattr(self,"condition"):
-            scale, bias = self.condition(semantic["global"]).chunk(2,-1)
-            e3 = e3 + confidence[:,::4]*(e3*scale[:,None,None].tanh()+bias[:,None,None])
+        if semantic is not None and hasattr(self,"global_attention"):
+            b, t, n, c = e3.shape
+            source = self.global_projection(semantic["global"]).reshape(b, 3, c)
+            update = self.global_attention(e3.reshape(b, t*n, c), source, source,
+                                           need_weights=False)[0].reshape(b, t, n, c)
+            e3 = e3 + confidence[:,::4]*update
         y = self.middle(e3,(length+3)//4)
         y = self.up2(torch.cat((y.repeat_interleave(2,1)[:,:e2.shape[1]],e2),-1))
         y = self.d2(y,(length+1)//2)

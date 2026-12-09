@@ -1,17 +1,48 @@
 """Fit candidate constant mounting transforms and lever arms on the gradient split."""
 import _bootstrap
 from pathlib import Path
+import json
 
 import numpy as np
 import torch
 
+from build_joint_calibration import add_joint_limits
+
 from sembio.config import cli, paths, sensor_config, write_json
 from sembio.data import load_manifest
 from sembio.kinematics import acceleration, fk, load_smpl_rest
+from sembio.losses import correlations
 from sembio.rotation import axis_to_matrix, geodesic, project
 
 
-def fit(cfg, output, source):
+def fit_coordination(root, rows, indices, frame_rate):
+    lags = (0, round(frame_rate/10), round(frame_rate/5))
+    shape = (4, len(lags), 6, 6)
+    sums, squares, counts = (torch.zeros(shape) for _ in range(3))
+    for row in rows:
+        labels = root/"semantic"/Path(row["file"]).with_suffix(".jsonl")
+        with labels.open(encoding="utf-8") as stream:
+            mode = json.loads(next(stream))["global"][0]-1
+        with np.load(root/row["file"]) as item:
+            a = torch.from_numpy(item["acc"][:, indices]).norm(dim=-1)
+            mask = torch.from_numpy(item["measured"][:, indices])
+        for i, lag in enumerate(lags):
+            if len(a) <= lag + 2:
+                continue
+            end = len(a)-lag
+            valid = mask[None, :end, :, None] & mask[None, lag:, None, :]
+            value, ok = correlations(a[None, :end, :, None], a[None, lag:, None, :], valid)
+            good = ok[0] & (valid[0].sum(0) >= 3)
+            sums[mode, i] += value[0]*good
+            squares[mode, i] += value[0].square()*good
+            counts[mode, i] += good
+    mean = sums/counts.clamp_min(1)
+    spread = (squares/counts.clamp_min(1)-mean.square()).clamp_min(0).sqrt()
+    return {"lags":list(lags), "coord_mean":mean.tolist(), "coord_spread":spread.tolist(),
+            "coord_available":(counts >= 2).tolist()}
+
+
+def fit(cfg, output, source, joint_limits=False):
     loc=paths(cfg)
     if output.exists():
         raise FileExistsError(output)
@@ -20,6 +51,9 @@ def fit(cfg, output, source):
     indices=sensor["indices"]
     joints=sensor["joints"]
     fps=cfg["data"]["fps"]
+    scale=float(cfg["data"].get("acceleration_scale_to_mps2", 1.0))
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Calibration acceleration scale must be positive and finite")
     rows=[r for r in load_manifest(cfg)["sequences"] if r["split"]=="train"]
     rotations=[]
     matrices=[]
@@ -29,7 +63,7 @@ def fit(cfg, output, source):
         with np.load(loc["processed"]/row["file"]) as item:
             acc,ori,pose=(torch.from_numpy(item[k]) for k in ("acc","ori","pose"))
             keep=torch.from_numpy(item["measured"][:,indices])
-        acc,ori=acc[:,indices],ori[:,indices]
+        acc,ori=acc[:,indices]*scale,ori[:,indices]
         r,p=fk(axis_to_matrix(pose),rest)
         r,p=r[:,joints],p[:,joints]
         local=r.transpose(-1,-2) @ ori
@@ -64,19 +98,36 @@ def fit(cfg, output, source):
         offset=torch.linalg.solve(lhs,(x.T@(w[:,0]*y))/len(x))
     before=y.square().mean().sqrt()
     after=(x@offset-y).square().mean().sqrt()
-    write_json(output,{"frame":"DIP-IMU SMPL inertial","source":source,
+    record={"frame":"DIP-IMU SMPL inertial","source":source,
                        "method":"Candidate mount averaging in SO(3); gradient-split Huber fit of common-translation-free lever arms",
                        "rest_joints_m":rest.tolist(),"mount_R":mount.tolist(),
                        "offset_m":offset.reshape(6,3).tolist(),"joint_limits":[],
                        "train_residual_rmse_before":float(before),"train_residual_rmse_after":float(after),
-                       "condition_number":cond,"train_sequence_hashes":[r["sha256"] for r in rows]})
+                       "condition_number":cond, "sensor_indices": indices,
+                       "acceleration_scale_to_mps2":scale,
+                       "train_sequence_hashes":sorted({r["sha256"] for r in rows})}
+    if joint_limits:
+        add_joint_limits(record)
+        if cfg["model"]["use_semantic"] and cfg["model"]["use_coordination_constraint"]:
+            record["coordination"] = fit_coordination(loc["processed"], rows, indices, fps)
+    write_json(output, record)
     print(output)
 
 
 if __name__=="__main__":
     def options(p):
-        p.add_argument("--output",type=Path,default=Path("assets/calibration/dipimu.candidate.json"))
-        p.add_argument("--confirmed-source",required=True,
-                       help="Provenance confirming common inertial frame, m/s² and common gravity treatment")
+        p.add_argument("--output", type=Path)
+        p.add_argument("--confirmed-source",
+                       help="Override the documented common-frame, scale and gravity assumptions")
+        p.add_argument("--for-experiment", action="store_true",
+                       help="Generate the configured calibration, including sourced joint limits")
     args,cfg=cli("Fit provisional virtual IMU parameters from training sequences",options)
-    fit(cfg,args.output,args.confirmed_source)
+    if args.for_experiment and not (cfg["model"]["use_joint_constraint"] or cfg["model"]["use_kinematic_constraint"]):
+        print("No virtual-sensor calibration is needed for this configuration.")
+        raise SystemExit(0)
+    output = args.output or (paths(cfg)["calibration"] if args.for_experiment
+                             else Path("assets/calibration/dipimu.candidate.json"))
+    source = args.confirmed_source or cfg["data"].get("calibration_source")
+    if not source:
+        raise ValueError("Document the dataset and unit assumptions in calibration_source")
+    fit(cfg, output, source, joint_limits=args.for_experiment)

@@ -128,15 +128,7 @@ def build_limits(rest):
     return sorted(limits, key=lambda entry: entry["joint"])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", type=Path,
-                        default=PROJECT / "assets/calibration/dipimu.candidate.json")
-    parser.add_argument("--output", type=Path,
-                        default=PROJECT / "assets/calibration/dipimu.json")
-    args = parser.parse_args()
-    raw = args.candidate.read_bytes()
-    record = json.loads(raw)
+def add_joint_limits(record):
     rest = np.asarray(record["rest_joints_m"], dtype=float)
     if rest.shape != (24, 3) or not np.isfinite(rest).all():
         raise ValueError("Candidate rest joints must be finite and shaped [24,3]")
@@ -146,6 +138,18 @@ def main():
         "and measured extension evidence. Hip and neck use sampled component envelopes. Shoulder uses neutral-adjusted "
         "intrinsic angles. Coupled degrees of freedom are approximated by independent bounds."
     )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", type=Path,
+                        default=PROJECT / "assets/calibration/dipimu.candidate.json")
+    parser.add_argument("--output", type=Path,
+                        default=PROJECT / "assets/calibration/dipimu.json")
+    args = parser.parse_args()
+    raw = args.candidate.read_bytes()
+    record = json.loads(raw)
+    add_joint_limits(record)
     record["joint_limit_candidate_sha256"] = hashlib.sha256(raw).hexdigest()
     # Create the derived file exclusively so a reference calibration cannot be overwritten.
     payload = json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False)

@@ -41,8 +41,9 @@ class Bidirectional(nn.Module):
         for length in lengths.unique().tolist():
             index = torch.where(lengths == length)[0]
             y = x[index, :length].contiguous()
-            if self.training and self.checkpoint:
-                y = checkpoint(self._run, y, use_reentrant=False)
+            if self.training and self.checkpoint and y.requires_grad:
+                # The official Mamba-3 SISO backward reads saved_tensors twice.
+                y = checkpoint(self._run, y, use_reentrant=not self.debug)
             else:
                 y = self._run(y)
             out[index, :length] = y.to(out.dtype)

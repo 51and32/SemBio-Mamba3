@@ -1,10 +1,13 @@
 """Process-isolated runner for the upstream PIP environment."""
+import _bootstrap
 from argparse import ArgumentParser
 from pathlib import Path
 import sys
 
 import numpy as np
 import torch
+
+from sembio.smpl import legacy_smpl_numpy
 
 
 def main():
@@ -20,7 +23,8 @@ def main():
     with np.load(args.input) as data:
         acc,ori=(torch.as_tensor(data[k],dtype=torch.float32) for k in ("acc","ori"))
     with torch.no_grad():
-        model=PIP().eval().requires_grad_(False)
+        with legacy_smpl_numpy():
+            model=PIP().eval().requires_grad_(False)
         # Use the same neutral start for every reconstruction condition.
         init=torch.eye(3).repeat(1,24,1,1)
         pose,_=model.predict(acc,ori,init)

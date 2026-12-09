@@ -12,6 +12,7 @@ import torch
 from .config import ROOT, paths
 from .kinematics import fk, load_smpl_rest
 from .rotation import geodesic
+from .smpl import legacy_smpl_numpy
 
 
 class PoseAdapter(ABC):
@@ -34,7 +35,8 @@ class TransPoseAdapter(PoseAdapter):
                 raise RuntimeError("TransPose import resolved to a different project")
             net.paths.smpl_file = str(smpl)
             net.paths.weights_file = str(weights)
-            self.model = net.TransPoseNet().to(device).eval().requires_grad_(False)
+            with legacy_smpl_numpy():
+                self.model = net.TransPoseNet().to(device).eval().requires_grad_(False)
             self.normalize = importlib.import_module("utils").normalize_and_concat
         finally:
             sys.path.remove(str(root))
@@ -46,6 +48,8 @@ class TransPoseAdapter(PoseAdapter):
         features = self.normalize(acceleration.float().contiguous(), orientation.float().contiguous()).to(self.device)
         self.model.reset()
         pose, _ = self.model.forward_offline(features)
+        if pose.shape != (len(acceleration), 24, 3, 3) or not pose.isfinite().all():
+            raise ValueError("TransPose returned invalid pose shape or nonfinite values")
         return pose.to(acceleration.device)
 
 
@@ -88,8 +92,9 @@ class PoseEvaluation:
         finally:
             sys.path.remove(str(root))
         self.ignored=[0,7,8,10,11,20,21,22,23]
-        self.eval=art.FullMotionEvaluator(str(paths(config)["smpl"]),joint_mask=torch.tensor([1,2,16,17]),
-                                          fps=config["data"]["fps"],device=device)
+        with legacy_smpl_numpy():
+            self.eval=art.FullMotionEvaluator(str(paths(config)["smpl"]),joint_mask=torch.tensor([1,2,16,17]),
+                                              fps=config["data"]["fps"],device=device)
 
     def __call__(self,pred,target):
         pred,target=pred.clone(),target.clone()

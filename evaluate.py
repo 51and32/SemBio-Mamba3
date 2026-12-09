@@ -3,7 +3,7 @@ from sembio.evaluation import evaluate
 
 
 def options(p):
-    p.add_argument("--models",nargs="+",default=["complete","placeholder","baseline","generator","ddpg"])
+    p.add_argument("--models",nargs="+",default=["ddpg"])
     p.add_argument("--pose",nargs="+",choices=["transpose","dip","pip"],default=[])
     p.add_argument("--split",choices=["val","test"],default="test")
     p.add_argument('--output',default='evaluation')

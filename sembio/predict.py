@@ -1,4 +1,5 @@
 import sys
+from itertools import groupby
 
 import numpy as np
 import torch
@@ -6,9 +7,8 @@ import torch
 from .config import paths, sensor_config
 from .data import load_manifest, windows
 from .generator import Generator, pack, restore
-from .labels import WORDS
 from .rotation import project
-from .semantic import SignalEncoder, TextEncoder
+from .semantic import SignalEncoder
 
 
 def device_for(config):
@@ -28,31 +28,45 @@ def load_weights(module, source, device, key):
 
 
 class Experiment:
-    def __init__(self, config, device):
+    def __init__(self, config, device, deployment=None):
         self.cfg, self.device = config, device
         self.run = paths(config)["run"]
-        self.manifest = load_manifest(config)
-        self.indices = sensor_config(config)["indices"]
-        self.joints = sensor_config(config)["joints"]
         self.step = config["data"]["semantic_window"]
-        self.mean = torch.tensor(self.manifest["mean"],device=device,dtype=torch.float32)
-        self.std = torch.tensor(self.manifest["std"],device=device,dtype=torch.float32)
-        self.student = self.static = None
+        self.student = self.coord_prototypes = None
+        if deployment is None:
+            self.manifest = load_manifest(config)
+            self.sensors = sensor_config(config)
+            stats = self.manifest
+        else:
+            self.manifest = None
+            self.sensors = deployment["sensors"]
+            stats = deployment
+        self.indices = self.sensors["indices"]
+        self.joints = self.sensors["joints"]
+        self.mean = torch.as_tensor(stats["mean"], device=device, dtype=torch.float32)
+        self.std = torch.as_tensor(stats["std"], device=device, dtype=torch.float32)
 
-    def load_semantics(self):
-        if not self.cfg['model']['use_semantic']:
+    def load_semantics(self, state=None):
+        if not self.cfg["model"]["use_semantic"]:
             return
-        if not self.cfg['model']['use_distillation']:
-            raise ValueError('Non-distilled dynamic semantics require a dedicated experimental encoder')
-        self.student = SignalEncoder(6,self.cfg["model"],self.step).to(self.device)
-        load_weights(self.student,self.run/"student_semantic_encoder.pt",self.device,"student")
+        if not self.cfg["model"]["use_distillation"]:
+            raise ValueError("Non-distilled dynamic semantics require a dedicated experimental encoder")
+        self.student = SignalEncoder(6, self.cfg["model"], self.step).to(self.device)
+        if state is None:
+            source = self.run/"student_semantic_encoder.pt"
+            if not source.is_file():
+                raise FileNotFoundError(f"Missing previous-stage checkpoint: {source}")
+            saved = torch.load(source, map_location=self.device, weights_only=True)
+            state = saved["student"]
+            self.coord_prototypes = saved.get("global_prototypes")
+        self.student.load_state_dict(state)
         self.student.requires_grad_(False).eval()
-        if self.cfg["model"]["use_static_semantic"]:
-            teacher = TextEncoder(self.cfg["model"]).to(self.device).eval()
-            load_weights(teacher,self.run/"teacher_text_encoder.pt",self.device,"text")
-            tokens = torch.tensor([i+1+len(WORDS) for i in self.indices],device=self.device)[:,None]
-            with torch.no_grad():
-                self.static = teacher(tokens)
+
+    def deployment(self, generator):
+        return {"schema": 1, "config": self.cfg, "sensors": self.sensors,
+                "mean": self.mean.detach().cpu(), "std": self.std.detach().cpu(),
+                "full": generator.full, "generator": generator.state_dict(),
+                "student": self.student.state_dict() if generator.full and self.student is not None else None}
 
     def build_generator(self, full):
         return Generator(self.cfg["model"],self.joints,full).to(self.device)
@@ -68,16 +82,19 @@ class Experiment:
         if self.student is not None and generator.full:
             with torch.no_grad():
                 semantics = self.student(x,observed,batch["valid"])
-                semantics["static"] = self.static
                 window = torch.arange(x.shape[1],device=x.device) // self.step
                 semantics["window_aligned"] = semantics["window"][:,window]
+                if auxiliary and self.coord_prototypes is not None:
+                    aligned = torch.nn.functional.normalize(semantics["global"].float(), dim=-1)
+                    prototypes = torch.nn.functional.normalize(self.coord_prototypes.float(), dim=-1)
+                    semantics["coord_probabilities"] = (aligned @ prototypes.T * 4).softmax(-1)
         return generator(x,observed,batch["valid"],semantics,auxiliary), semantics
 
     def batch(self, raw):
         return {k: torch.as_tensor(v,device=self.device) for k,v in raw.items()}
 
     @torch.inference_mode()
-    def reconstruct(self, generator, acc, ori, failed):
+    def reconstruct(self, generator, acc, ori, failed, on_windows=None):
         if not 0 <= failed < 6:
             raise ValueError("Missing sensor index must be in [0,6)")
         if acc.ndim != 3 or acc.shape[1:] != (6,3) or ori.shape != (*acc.shape[:2],3,3):
@@ -89,22 +106,47 @@ class Experiment:
         weight = torch.zeros(len(acc),device=self.device)
         sum_acc = torch.zeros_like(acc[:,failed])
         sum_ori = torch.zeros_like(ori[:,failed])
-        for start,stop in windows(len(acc),size,stride):
-            length = stop-start
-            a = acc[start:stop][None]
-            r = ori[start:stop][None]
-            x = pack(a,r,observed,self.mean[self.indices],self.std[self.indices])
-            valid = torch.ones(1,length,device=self.device,dtype=torch.bool)
-            pred, _ = self.forward(generator,{"valid": valid},observed,auxiliary=False,packed=x)
-            a,r = restore(pred,a,r,observed,self.mean[self.indices],self.std[self.indices])
-            w = torch.hann_window(length+2,periodic=False,device=self.device)[1:-1].clamp_min(1e-3)
-            weight[start:stop] += w
-            sum_acc[start:stop] += a[0,:,failed]*w[:,None]
-            sum_ori[start:stop] += r[0,:,failed]*w[:,None,None]
+        microbatch = self.cfg.get("runtime", {}).get("inference_windows", 8)
+        if microbatch < 1:
+            raise ValueError("inference_windows must be positive")
+        groups = groupby(windows(len(acc), size, stride), key=lambda span: span[1]-span[0])
+        for length, group in groups:
+            spans = list(group)
+            w = torch.hann_window(length+2, periodic=False, device=self.device)[1:-1].clamp_min(1e-3)
+            for offset in range(0, len(spans), microbatch):
+                chunk = spans[offset:offset+microbatch]
+                a = torch.stack([acc[start:stop] for start, stop in chunk])
+                r = torch.stack([ori[start:stop] for start, stop in chunk])
+                mask = observed.expand(len(chunk), -1)
+                x = pack(a, r, mask, self.mean[self.indices], self.std[self.indices])
+                valid = torch.ones(len(chunk), length, device=self.device, dtype=torch.bool)
+                pred, sem = self.forward(generator, {"valid": valid}, mask, auxiliary=on_windows is not None, packed=x)
+                if on_windows is not None:
+                    on_windows(chunk, pred, sem, mask, valid)
+                a, r = restore(pred, a, r, mask, self.mean[self.indices], self.std[self.indices])
+                for i, (start, stop) in enumerate(chunk):
+                    weight[start:stop] += w
+                    sum_acc[start:stop] += a[i, :, failed]*w[:, None]
+                    sum_ori[start:stop] += r[i, :, failed]*w[:, None, None]
         result_a,result_r = acc.clone(),ori.clone()
         result_a[:,failed] = (sum_acc/weight[:,None]).to(result_a.dtype)
         result_r[:,failed] = project(sum_ori/weight[:,None,None]).to(result_r.dtype)
         return result_a,result_r
+
+
+def from_bundle(path):
+    bundle = torch.load(path, map_location="cpu", weights_only=True)
+    if bundle.get("schema") != 1:
+        raise ValueError("Unsupported SemBio-Mamba deployment bundle")
+    config = bundle["config"]
+    ex = Experiment(config, device_for(config), deployment=bundle)
+    model = ex.build_generator(bundle["full"]).eval()
+    model.load_state_dict(bundle["generator"])
+    if model.full and config["model"]["use_semantic"]:
+        if bundle["student"] is None:
+            raise ValueError("Deployment bundle is missing the semantic student")
+        ex.load_semantics(bundle["student"])
+    return ex, model
 
 
 def models(experiment, names):

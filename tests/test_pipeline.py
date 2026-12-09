@@ -1,3 +1,4 @@
+import os
 from copy import deepcopy
 from collections import defaultdict
 
@@ -33,7 +34,7 @@ def batch():
 
 
 def test_real_archive_and_splits():
-    c=load(ROOT/"configs/main.yaml")
+    c=load(os.environ.get("SEMBIO_TEST_CONFIG", ROOT/"configs/main.yaml"))
     if not paths(c)["raw"].exists():
         pytest.skip("Official DIP-IMU absent")
     files=discover(paths(c)["raw"])
@@ -42,21 +43,25 @@ def test_real_archive_and_splits():
     assert ori.shape[1:]==(17,3,3)
     assert pose.shape[1:]==(24,3)
     assert sensor_config(c)["indices"]==[7,8,11,12,0,2]
+    if not (paths(c)["processed"]/"manifest.json").is_file():
+        pytest.skip("Processed DIP-IMU absent")
     manifest=load_manifest(c)
     sets=defaultdict(set)
-    names=set()
+    recordings={}
+    segment_names=set()
     for row in manifest["sequences"]:
-        assert row["sha256"] not in names
-        names.add(row["sha256"])
+        assert row["file"] not in segment_names
+        segment_names.add(row["file"])
+        assert recordings.setdefault(row["sha256"], (row["source"], row["split"])) == (row["source"], row["split"])
         sets[row["split"]].add(row["subject"])
     assert sets["train"].isdisjoint(sets["val"]|sets["test"])
     assert sets["feedback"] <= set(c["data"]["train"])
     assert sets["test"].isdisjoint(sets["val"])
-    assert len(files)==len(manifest["sequences"])+len(manifest["rejected"])
+    assert len(files)==len(recordings)+len(manifest["rejected"])
 
 
 def test_semantic_alignment_and_feedback_exclusion():
-    c=load(ROOT/"configs/main.yaml")
+    c=load(os.environ.get("SEMBIO_TEST_CONFIG", ROOT/"configs/main.yaml"))
     if not (paths(c)["processed"]/"semantic").is_dir():
         pytest.skip("Real derived semantics absent")
     dataset=Windows(c,"train",semantics=True)
@@ -65,8 +70,8 @@ def test_semantic_alignment_and_feedback_exclusion():
         item=dataset[i]
         assert row["split"]=="train"
         assert item["valid"].sum()==stop-start
-        assert item["frame_token"].shape==(240,17,5)
-        assert item["window_token"].shape==(8,17,5)
+        assert item["frame_token"].shape==(240,17,7)
+        assert item["window_token"].shape==(8,17,8)
         assert not item["label_mask"][stop-start:].any()
     feedback={row["file"] for row,_,_ in Windows(c,"feedback").samples}
     assert not feedback & {row["file"] for row,_,_ in dataset.samples}
