@@ -37,6 +37,11 @@ def paths(config):
     return {key: ROOT / value for key, value in config["paths"].items()}
 
 
+def semantic_dir(config):
+    loc = paths(config)
+    return loc.get("semantics", loc["processed"]/"semantic")
+
+
 def sensor_config(config):
     values = load(paths(config)["sensors"])
     if len(set(values["indices"])) != 6 or not all(0 <= i < 17 for i in values["indices"]):

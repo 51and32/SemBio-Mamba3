@@ -41,6 +41,12 @@
     python evaluate.py --config configs/main.yaml --models ddpg --pose transpose --plots --output main_report
     python scripts/plot_training.py --config configs/main.yaml
 
+## 关节方向与运动阶段语义
+
+已有 main_v2 预处理时，使用独立语义实验配置启动。它增加通过姿态及 IMU 一致性检查的肘膝屈伸、起止和双侧活动关系。规则、支持数量和输出路径见语义说明。 [关节语义说明](docs/SEMANTIC_KINEMATICS.md)
+
+    bash scripts/run_main_experiment.sh configs/semantic_kinematics.yaml labels
+
 ## 部署推理
 
     python inference.py --bundle runs/main_v2/generator_final.inference.pt --input imu6.npz --failed 5 --output reconstructed.npz

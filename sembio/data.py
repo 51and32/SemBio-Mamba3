@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .config import paths, sensor_config, write_json
+from .config import paths, semantic_dir, sensor_config, write_json
 
 
 def discover(root):
@@ -238,7 +238,19 @@ class Windows:
                         for start, stop in windows(row["frames"], self.data["window"], self.data["stride"])]
         if not self.samples:
             raise ValueError(f"Empty split: {split}")
-        self.semantics = semantics
+        self.labels = semantic_dir(config) if semantics else None
+        if self.labels is not None:
+            from .labels import semantic_schema
+            meta = self.labels/"vocabulary.json"
+            if not meta.is_file():
+                raise FileNotFoundError(f"Run build_semantic_dataset.py first: {meta}")
+            expected, vocabulary, _ = semantic_schema(config["model"])
+            declared = json.loads(meta.read_text(encoding="utf-8"))
+            if declared.get("schema") != expected or tuple(declared.get("tokens", ())) != vocabulary:
+                raise ValueError(f"Semantic vocabulary does not match the configured encoder: {self.labels}")
+            sources = sorted({r["sha256"] for r in self.manifest["sequences"] if r["split"] == "train"})
+            if declared.get("train_sources") != sources:
+                raise ValueError("Semantic thresholds and labels must come from the current gradient training split")
         self.cache = {}
 
     def __len__(self):
@@ -255,9 +267,9 @@ class Windows:
         sample = {key: np.pad(array[start:stop], [(0, size-length)] + [(0, 0)]*(array.ndim-1))
                   for key, array in self.cache[name].items()}
         sample["valid"] = np.arange(size) < length
-        if self.semantics:
+        if self.labels is not None:
             from .labels import sample_labels
-            path = self.root / "semantic" / Path(name).with_suffix(".jsonl")
+            path = self.labels / Path(name).with_suffix(".jsonl")
             if not path.exists():
                 raise FileNotFoundError(f"Run build_semantic_dataset.py first: {path}")
             sample.update(sample_labels(path, start, size, self.data["semantic_window"]))

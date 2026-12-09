@@ -1,0 +1,7 @@
+extends: main.yaml
+paths:
+  semantics: data/processed/main_v2/semantic_kinematics
+  run: runs/main_v2_kinematics
+  calibration: data/processed/main_v2/calibration.kinematics.json
+model:
+  use_directional_semantics: true

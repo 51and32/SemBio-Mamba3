@@ -8,19 +8,19 @@ import torch
 
 from build_joint_calibration import add_joint_limits
 
-from sembio.config import cli, paths, sensor_config, write_json
+from sembio.config import cli, paths, semantic_dir, sensor_config, write_json
 from sembio.data import load_manifest
 from sembio.kinematics import acceleration, fk, load_smpl_rest
 from sembio.losses import correlations
 from sembio.rotation import axis_to_matrix, geodesic, project
 
 
-def fit_coordination(root, rows, indices, frame_rate):
+def fit_coordination(root, labels_dir, rows, indices, frame_rate):
     lags = (0, round(frame_rate/10), round(frame_rate/5))
     shape = (4, len(lags), 6, 6)
     sums, squares, counts = (torch.zeros(shape) for _ in range(3))
     for row in rows:
-        labels = root/"semantic"/Path(row["file"]).with_suffix(".jsonl")
+        labels = labels_dir/Path(row["file"]).with_suffix(".jsonl")
         with labels.open(encoding="utf-8") as stream:
             mode = json.loads(next(stream))["global"][0]-1
         with np.load(root/row["file"]) as item:
@@ -109,7 +109,7 @@ def fit(cfg, output, source, joint_limits=False):
     if joint_limits:
         add_joint_limits(record)
         if cfg["model"]["use_semantic"] and cfg["model"]["use_coordination_constraint"]:
-            record["coordination"] = fit_coordination(loc["processed"], rows, indices, fps)
+            record["coordination"] = fit_coordination(loc["processed"], semantic_dir(cfg), rows, indices, fps)
     write_json(output, record)
     print(output)
 

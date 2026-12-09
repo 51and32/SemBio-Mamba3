@@ -8,3 +8,5 @@
 6. 推理批量处理等长窗口，重叠区域加权融合，全程同一个失效传感器索引。外部姿态模型在补齐后才做各自的坐标变换。主实验同一 checkpoint 覆盖六种失效。
 
 正式 Linux CUDA 配置保留梯度检查点。Mamba-3 SISO 的自定义 backward 重复读取 saved_tensors，正式分支使用 PyTorch 的 reentrant 检查点路径。GRU 调试配置继续用于独立 CPU 测试。运行配置、依赖、数据校准及前序权重指纹记录在各阶段的 provenance JSON。
+
+独立配置 configs/semantic_kinematics.yaml 在同一窗口和帧索引上加入经过关节轴及近远端 IMU 共证的屈伸、阶段和双侧关系。保留训练支持门槛与拒识槽，使用独立教师和学生检查点。 [关节语义说明](SEMANTIC_KINEMATICS.md)

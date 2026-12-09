@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from .labels import VOCAB, WINDOW_TOKENS
+from .labels import semantic_schema
 from .temporal import Temporal, pool_windows
 
 
@@ -10,8 +10,9 @@ class TextEncoder(nn.Module):
     def __init__(self, config):
         super().__init__()
         dim = config["dim"]
-        self.embedding = nn.Embedding(len(VOCAB), dim, padding_idx=0)
-        self.position = nn.Parameter(torch.randn(WINDOW_TOKENS, dim)*0.02)
+        _, vocabulary, token_count = semantic_schema(config)
+        self.embedding = nn.Embedding(len(vocabulary), dim, padding_idx=0)
+        self.position = nn.Parameter(torch.randn(token_count, dim)*0.02)
         layer = nn.TransformerEncoderLayer(dim, config["heads"], dim*4, config["dropout"], batch_first=True)
         self.encoder = nn.TransformerEncoder(layer, config["layers"], enable_nested_tensor=False)
         self.projection = nn.Linear(dim, dim)
@@ -61,12 +62,24 @@ class SignalEncoder(nn.Module):
                 "confidence": self.confidence(y).sigmoid().squeeze(-1)}
 
 
-def contrastive(signals, texts, tokens, valid, limit=512):
+def contrastive(signals, texts, tokens, valid, limit=512, priority=None):
     x, y, labels = signals[valid].float(), texts[valid].float(), tokens[valid]
     if not len(x):
         return signals.sum()*0, signals.new_zeros(())
     if len(x) > limit:
-        selected = torch.randperm(len(x), device=x.device)[:limit]
+        permutation = torch.randperm(len(x), device=x.device)
+        if priority is not None:
+            ordered_priority = priority[valid][permutation]
+            events = permutation[ordered_priority == 2][:limit//16]
+            used = torch.zeros(len(x), dtype=torch.bool, device=x.device)
+            used[events] = True
+            additional = permutation[(ordered_priority > 0) & ~used[permutation]]
+            additional = additional[:limit//4-len(events)]
+            used[additional] = True
+            remainder = permutation[~used[permutation]][:limit-len(events)-len(additional)]
+            selected = torch.cat((events, additional, remainder))
+        else:
+            selected = permutation[:limit]
         x, y, labels = x[selected], y[selected], labels[selected]
     score = F.normalize(x, dim=-1) @ F.normalize(y, dim=-1).T / 0.07
     positive = (labels[:, None] == labels[None]).all(-1)

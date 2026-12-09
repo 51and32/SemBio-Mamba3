@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from sembio.config import ROOT, load, paths, sensor_config
+from sembio.config import ROOT, load, paths, semantic_dir, sensor_config
 from sembio.data import discover, load_manifest, read_raw, windows, Windows
 from sembio.ddpg import DDPG, reward
 from sembio.evaluation import signal_metrics
@@ -62,7 +62,7 @@ def test_real_archive_and_splits():
 
 def test_semantic_alignment_and_feedback_exclusion():
     c=load(os.environ.get("SEMBIO_TEST_CONFIG", ROOT/"configs/main.yaml"))
-    if not (paths(c)["processed"]/"semantic").is_dir():
+    if not semantic_dir(c).is_dir():
         pytest.skip("Real derived semantics absent")
     dataset=Windows(c,"train",semantics=True)
     for i in (0,len(dataset)-1):
@@ -70,8 +70,9 @@ def test_semantic_alignment_and_feedback_exclusion():
         item=dataset[i]
         assert row["split"]=="train"
         assert item["valid"].sum()==stop-start
-        assert item["frame_token"].shape==(240,17,7)
-        assert item["window_token"].shape==(8,17,8)
+        enriched = c["model"].get("use_directional_semantics", False)
+        assert item["frame_token"].shape == (240, 17, 12 if enriched else 7)
+        assert item["window_token"].shape == (8, 17, 12 if enriched else 8)
         assert not item["label_mask"][stop-start:].any()
     feedback={row["file"] for row,_,_ in Windows(c,"feedback").samples}
     assert not feedback & {row["file"] for row,_,_ in dataset.samples}

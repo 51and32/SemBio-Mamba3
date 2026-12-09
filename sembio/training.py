@@ -13,10 +13,11 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from .config import ROOT, cli, paths, write_json
+from .config import ROOT, cli, paths, semantic_dir, write_json
 from .data import Windows
 from .ddpg import DDPG, reward
 from .kinematics import Biomechanics
+from .labels import EVENT_TOKEN_IDS, KINEMATIC_TOKENS, PHASE_TOKEN_COLUMN, WINDOW_TOKENS
 from .losses import missing_only, reconstruction
 from .pose import TransPoseAdapter, reward_pose_metrics
 from .predict import Experiment, device_for, load_weights
@@ -53,10 +54,10 @@ def experiment_inputs(config, name, ex):
         item = loc["processed"]/row["file"]
         files.append(item)
         if use_labels:
-            label = loc["processed"]/"semantic"/item.name
+            label = semantic_dir(config)/item.name
             files.extend((label, label.with_suffix(".jsonl")))
     if use_labels:
-        files.append(loc["processed"]/"semantic/vocabulary.json")
+        files.append(semantic_dir(config)/"vocabulary.json")
     if name == "distillation":
         files.append(ex.run/FILES["semantic"])
     if name in ("generator", "ddpg"):
@@ -155,7 +156,15 @@ class Stage:
             mask = batch["label_mask"] & valid[...,None]
             window = pool_windows(mask[...,None].float(),valid,ex.step)[0].squeeze(-1)>0
             masks = {"global":valid.any(1),"static":mask.any(1),"window":window,"frame":mask}
-            metrics = {k: contrastive(signal[k],text[k],batch[f"{k}_token"],masks[k]) for k in masks}
+            metrics = {}
+            for key, valid_mask in masks.items():
+                tokens = batch[f"{key}_token"]
+                priority = None
+                if tokens.shape[-1] == KINEMATIC_TOKENS:
+                    phase = tokens[..., PHASE_TOKEN_COLUMN]
+                    event = (phase == EVENT_TOKEN_IDS[0]) | (phase == EVENT_TOKEN_IDS[1])
+                    priority = tokens[..., WINDOW_TOKENS:-1].ne(0).any(-1).long() + event.long()
+                metrics[key] = contrastive(signal[key], text[key], tokens, valid_mask, priority=priority)
             return torch.stack([v[0] for v in metrics.values()]).mean(), {f"retrieval_{k}":float(v[1]) for k,v in metrics.items()}
         if name=="distillation":
             return distillation(signal,text,ex.indices,observed,valid,ex.step,batch["label_mask"]), {}
