@@ -1,7 +1,6 @@
 import sys
 from itertools import groupby
 
-import numpy as np
 import torch
 
 from .config import paths, sensor_config
@@ -30,7 +29,9 @@ def load_weights(module, source, device, key):
 class Experiment:
     def __init__(self, config, device, deployment=None):
         self.cfg, self.device = config, device
-        self.run = paths(config)["run"]
+        loc = paths(config)
+        self.run = loc["run"]
+        self.pretrained_run = loc.get("pretrained_run", self.run)
         self.step = config["data"]["semantic_window"]
         self.student = self.coord_prototypes = None
         if deployment is None:
@@ -53,7 +54,7 @@ class Experiment:
             raise ValueError("Non-distilled dynamic semantics require a dedicated experimental encoder")
         self.student = SignalEncoder(6, self.cfg["model"], self.step).to(self.device)
         if state is None:
-            source = self.run/"student_semantic_encoder.pt"
+            source = self.pretrained_run/"student_semantic_encoder.pt"
             if not source.is_file():
                 raise FileNotFoundError(f"Missing previous-stage checkpoint: {source}")
             saved = torch.load(source, map_location=self.device, weights_only=True)
@@ -158,7 +159,8 @@ def models(experiment, names):
     for name in names:
         if name in files:
             model = experiment.build_generator(name != "baseline").eval()
-            load_weights(model,experiment.run/files[name],experiment.device,"generator")
+            directory = experiment.run if name == "ddpg" else experiment.pretrained_run
+            load_weights(model, directory/files[name], experiment.device, "generator")
             result[name] = model
         elif name in ("complete","placeholder"):
             result[name] = None

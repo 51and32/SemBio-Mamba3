@@ -75,10 +75,10 @@ class ExternalPoseAdapter(PoseAdapter):
         return pose
 
 
-def reward_pose_metrics(pred, target, rest):
-    _, p = fk(pred,rest)
-    _, t = fk(target,rest)
-    return torch.stack((geodesic(pred[:,1:],target[:,1:]).mean(), (p-t).norm(dim=-1).mean()))
+def frame_pose_errors(pred, target, rest):
+    _, p = fk(pred, rest)
+    _, t = fk(target, rest)
+    return torch.stack((geodesic(pred[:, 1:], target[:, 1:]).mean(1), (p-t).norm(dim=-1).mean(1)), -1)
 
 
 class PoseEvaluation:

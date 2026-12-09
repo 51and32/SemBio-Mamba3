@@ -1,0 +1,4 @@
+extends: main.yaml
+paths:
+  run: runs/main_v2_motion_aware
+  pretrained_run: runs/main_v2

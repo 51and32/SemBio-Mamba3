@@ -15,11 +15,14 @@ from torch.utils.data import DataLoader
 
 from .config import ROOT, cli, paths, semantic_dir, write_json
 from .data import Windows
-from .ddpg import DDPG, reward
+from .ddpg import (DDPG, build_state, checkpoint_schema, motion_enabled, motion_reward,
+                   require_checkpoint_schema, reward)
+from .feedback import aggregate, feedback_log, recording_totals, window_metrics
 from .kinematics import Biomechanics
 from .labels import EVENT_TOKEN_IDS, KINEMATIC_TOKENS, PHASE_TOKEN_COLUMN, WINDOW_TOKENS
 from .losses import missing_only, reconstruction
-from .pose import TransPoseAdapter, reward_pose_metrics
+from .motion_state import FAILURES, STATES, assignments, calibrate, sequence_energies
+from .pose import TransPoseAdapter, frame_pose_errors
 from .predict import Experiment, device_for, load_weights
 from .rotation import axis_to_matrix, geodesic
 from .semantic import SignalEncoder, TextEncoder, contrastive, distillation
@@ -61,9 +64,9 @@ def experiment_inputs(config, name, ex):
     if name == "distillation":
         files.append(ex.run/FILES["semantic"])
     if name in ("generator", "ddpg"):
-        files.append(ex.run/FILES["baseline" if name == "generator" else "generator"])
+        files.append(ex.pretrained_run/FILES["baseline" if name == "generator" else "generator"])
         if config["model"]["use_semantic"]:
-            files.append(ex.run/FILES["distillation"])
+            files.append(ex.pretrained_run/FILES["distillation"])
         if config["model"]["use_biomechanical_constraint"] and any(
                 config["model"][key] for key in ("use_joint_constraint", "use_kinematic_constraint")):
             files.append(loc["calibration"])
@@ -117,7 +120,7 @@ class Stage:
                 gradient_sources = {r["sha256"] for r in ex.manifest["sequences"] if r["split"] == "train"}
                 self.biomech = Biomechanics(constraint_cfg, ex.joints, gradient_sources, ex.indices).to(ex.device)
                 ex.load_semantics()
-                source = ex.run/FILES["baseline" if name=="generator" else "generator"]
+                source = ex.pretrained_run/FILES["baseline" if name=="generator" else "generator"]
                 state = torch.load(source,map_location=ex.device,weights_only=True)
                 self.model["generator"].load_state_dict(state["generator"],strict=name=="ddpg")
             if name=="ddpg":
@@ -125,7 +128,8 @@ class Stage:
                     raise ValueError('DDPG is disabled in this configuration')
                 if not m['use_biomechanical_constraint'] or not all(m[key] for key in ('use_joint_constraint','use_kinematic_constraint','use_coordination_constraint')):
                     raise ValueError('Six-weight DDPG requires all six active losses')
-                self.rl = DDPG(config['rl'], ex.device, size=36)
+                self.rl = DDPG(config["rl"], ex.device)
+                self.motion_calibration = None
                 self.pose = TransPoseAdapter(config,ex.device)
                 self.feedback_rows = [r for r in ex.manifest["sequences"] if r["split"]=="feedback"]
         self.model.to(ex.device)
@@ -186,11 +190,14 @@ class Stage:
 
     @torch.inference_mode()
     def feedback(self):
-        model = self.model["generator"]
+        model, ex = self.model["generator"], self.ex
+        was_training = model.training
         model.eval()
-        gathered = [[] for _ in range(6)]
-        loss_terms = []
-        ex = self.ex
+        records, record_losses = {}, {}
+        data = self.cfg["data"]
+        aware = motion_enabled(self.cfg["rl"])
+        options = self.cfg["rl"]["motion_aware"]
+        size = data["semantic_window"]
         try:
             for row in self.feedback_rows:
                 if row["split"] != "feedback":
@@ -201,10 +208,14 @@ class Stage:
                     features["pose"] = torch.as_tensor(item["pose"], device=ex.device)
                 a, r, measured = (features[k] for k in ("acc", "ori", "measured"))
                 target_pose = axis_to_matrix(features["pose"])
-                for failed in range(6):
-                    mask = measured[:, failed]
-                    if not mask.any():
-                        continue
+                for failed in range(FAILURES):
+                    visible = [i for i in range(FAILURES) if i != failed]
+                    if aware:
+                        energy, valid = sequence_energies(a, r, measured, failed, self.motion_calibration)
+                        membership = assignments(energy, valid, self.motion_calibration)
+                    else:
+                        membership = a.new_zeros((math.ceil(len(a)/size), len(STATES)))
+                    collected = []
 
                     def collect_terms(spans, pred, semantic, observed, valid):
                         target = {key: torch.stack([value[lo:hi] for lo, hi in spans])
@@ -212,36 +223,41 @@ class Stage:
                         target["valid"] = valid
                         terms, _ = reconstruction(pred, target, observed, ex.mean[ex.indices],
                                                   ex.std[ex.indices], self.biomech, semantic, coord=True)
-                        loss_terms.append(terms)
+                        count = int((target["measured"][..., failed] & valid).sum())
+                        if count:
+                            collected.append((terms * count, count))
 
                     pa, pr = ex.reconstruct(model, a, r, failed, on_windows=collect_terms)
-                    a0, a1 = pa[mask, failed], a[mask, failed]
-                    angle = geodesic(pr[mask, failed], r[mask, failed]).mean()
-                    waveform = 1-torch.nn.functional.cosine_similarity(a0-a0.mean(0), a1-a1.mean(0), dim=0).mean()
                     pose = self.pose.predict(pa, pr)
-                    gathered[failed].append(torch.cat((torch.stack(((a0-a1).abs().mean(), angle, waveform)),
-                                                       reward_pose_metrics(pose, target_pose, self.pose.rest))))
+                    pose_errors = frame_pose_errors(pose, target_pose, self.pose.rest)
+                    pose_errors = pose_errors.masked_fill(~measured[:, visible].all(1)[:, None], torch.nan)
+                    values, counts = window_metrics(pa[:, failed], a[:, failed], pr[:, failed], r[:, failed],
+                                                   measured[:, failed], pose_errors, size, data["fps"], options)
+                    key = (row["sha256"], failed)
+                    totals = recording_totals(values, counts, membership)
+                    if key in records:
+                        totals = {k: records[key][k] + v for k, v in totals.items()}
+                    records[key] = totals
+                    record_losses.setdefault(key, []).extend(collected)
         finally:
-            model.train()
-        if not all(gathered) or not loss_terms:
+            model.train(was_training)
+        loss_by_position = [[] for _ in range(FAILURES)]
+        for (_, failed), items in record_losses.items():
+            if items:
+                loss_by_position[failed].append(sum(loss for loss, _ in items)/sum(n for _, n in items))
+        if not all(loss_by_position):
             raise ValueError("DDPG feedback requires measured targets for each of the six failure positions")
-        positions = torch.stack([torch.stack(rows).mean(0) for rows in gathered])
-        result = {"metrics": positions.mean(0), "positions": positions[:, :2],
-                  "losses": torch.stack(loss_terms).mean(0)}
+        losses = torch.stack([torch.stack(rows).mean(0) for rows in loss_by_position]).mean(0)
+        result = aggregate(records, losses, options)
         if not all(values.isfinite().all() for values in result.values()):
             raise FloatingPointError("Nonfinite DDPG feedback")
-        return result
+        if not result["metrics_valid"].all() or not result["positions_valid"].all():
+            raise ValueError("DDPG feedback lacks valid overall signal or pose measurements")
+        return {k: result[k] for k in ("metrics", "positions", "losses")} if not aware else result
 
     def state(self, feedback, previous, weights, progress):
-        floor = self.cfg["rl"].get("normalization_floor", 0.01)
-        ref = self.feedback_reference
-        scale = ref["losses"].clamp_min(floor)
-        return torch.cat((feedback["metrics"]/ref["metrics"].clamp_min(floor),
-                          feedback["losses"]/scale,
-                          (feedback["losses"]-previous["losses"])/scale,
-                          weights/self.weights.clamp_min(floor),
-                          (feedback["positions"]/ref["positions"].clamp_min(floor)).flatten(),
-                          weights.new_tensor([progress])))
+        return build_state(feedback, previous, self.feedback_reference, weights,
+                           self.weights, progress, self.cfg["rl"])
 
     def epoch(self, loader, epoch, optimizer=None, stop_after=None):
         training = optimizer is not None
@@ -274,6 +290,10 @@ class Stage:
                     # Clone outside inference mode before using the state in differentiable policy updates.
                     first = {k: v.clone() for k, v in self.feedback().items()}
                     self.current = self.previous = self.feedback_reference = first
+                    if motion_enabled(self.cfg["rl"]):
+                        if getattr(self, "record_transitions", True):
+                            write_json(self.ex.run/"ddpg_feedback_reference.json", feedback_log(first))
+                        motion_reward(first, first, first, weights, weights, self.cfg["rl"])
                 progress = (epoch + updates/epoch_updates)/total_epochs
                 state = self.state(self.current, self.previous, weights, progress)
                 action = self.rl.act(state)
@@ -316,16 +336,28 @@ class Stage:
                 end = i+1==len(loader) or updates==stop_after
                 if do_rl and (updates % interval==0 or end):
                     after = {k: v.clone() for k, v in self.feedback().items()}
-                    value = reward(self.current["metrics"], after["metrics"], self.feedback_reference["metrics"],
-                                   self.cfg["rl"], after["positions"], self.feedback_reference["positions"])
+                    rl_config = self.cfg["rl"]
+                    if motion_enabled(rl_config):
+                        value, breakdown = motion_reward(self.current, after, self.feedback_reference,
+                                                        self.control_weights, weights, rl_config)
+                    else:
+                        value = reward(self.current["metrics"], after["metrics"], self.feedback_reference["metrics"],
+                                       rl_config, after["positions"], self.feedback_reference["positions"])
+                        breakdown = {}
                     progress = (epoch + updates/epoch_updates)/total_epochs
                     terminal = epoch+1 == total_epochs and i+1 == len(loader)
                     next_state = self.state(after, self.current, weights, progress)
-                    rl_stats = self.rl.observe(state, action, value, next_state, terminal)
-                    with (self.ex.run/"ddpg_transitions.jsonl").open("a",encoding="utf-8") as stream:
-                        stream.write(json.dumps({"epoch":epoch,"step":updates,"reward":float(value),
-                                                 "weights":weights.tolist(),
-                                                 "feedback":{k:v.tolist() for k,v in after.items()},**rl_stats})+"\n")
+                    rl_stats = self.rl.observe(state, action, value, next_state, terminal) if value is not None else {}
+                    transition = {
+                        "schema": self.rl.checkpoint_schema()["schema"], "epoch": epoch, "step": updates,
+                        "reward": float(value) if value is not None else None,
+                        "weights": weights.tolist(), "actor_loss": None, "critic_loss": None,
+                        "feedback": feedback_log(after), **breakdown, **rl_stats,
+                    }
+                    self.last_transition = transition
+                    if getattr(self, "record_transitions", True):
+                        with (self.ex.run/"ddpg_transitions.jsonl").open("a", encoding="utf-8") as stream:
+                            stream.write(json.dumps(transition, allow_nan=False)+"\n")
                     self.previous, self.current, self.control_weights, state = self.current, after, weights, None
                 if updates==stop_after:
                     break
@@ -357,7 +389,16 @@ def execute(config,name,resume=False,profile=False):
         run.mkdir(parents=True,exist_ok=True)
         if latest.exists()!=resume or (best_path.exists() and not resume):
             raise ValueError(f"{name}: use --resume with an existing latest checkpoint or choose a new run directory")
+    saved = torch.load(latest, map_location="cpu", weights_only=True) if resume else None
+    if name == "ddpg" and saved is not None:
+        # Validate before loading any actor, critic, replay, or stage weights.
+        require_checkpoint_schema(saved.get("rl", {}), checkpoint_schema(config["rl"]))
+        if saved["config"] != config:
+            raise ValueError("Resume configuration changed")
     stage = Stage(config,name,ex)
+    stage.record_transitions = not profile
+    if name == "ddpg" and motion_enabled(config["rl"]):
+        stage.motion_calibration = (saved["motion_calibration"] if resume else calibrate(config, ex.manifest))
     labels = name in ("semantic","distillation")
     train = DataLoader(Windows(config,"train",labels),batch_size=t["batch"],shuffle=True)
     val = DataLoader(Windows(config,"val",labels),batch_size=t["batch"],shuffle=False)
@@ -377,7 +418,7 @@ def execute(config,name,resume=False,profile=False):
     if not profile:
         metadata = {"inputs":inputs, "sha256":provenance, "runtime":runtime_record(device)}
     if resume:
-        state = torch.load(latest,map_location="cpu",weights_only=True)
+        state = saved
         if state["config"]!=config or state["manifest"]!=provenance:
             raise ValueError("Resume configuration or an input artifact changed")
         stage.model.load_state_dict(state["model"])
@@ -394,10 +435,12 @@ def execute(config,name,resume=False,profile=False):
                 setattr(stage, key, {k: v.to(device) for k, v in state[key].items()})
             stage.control_weights = state["control_weights"].to(device)
             stage.val_reference = state["val_reference"]
-    if stage.rl is not None and stage.val_reference is None:
+    if stage.rl is not None and stage.val_reference is None and not profile:
         reference,_ = stage.epoch(val,0)
         stage.val_reference = [reference["physical_mae"],reference["orientation_rad"]]
     if not profile:
+        if stage.rl is not None and stage.motion_calibration is not None:
+            write_json(run/"motion_state_calibration.json", stage.motion_calibration)
         write_json(run/f"{name}_config.json",config)
         write_json(run/f"{name}_provenance.json",metadata)
     for epoch in range(begin,epochs):
@@ -407,7 +450,8 @@ def execute(config,name,resume=False,profile=False):
         memory = int(torch.cuda.max_memory_allocated()) if device.type=="cuda" else 0
         if profile:
             print(json.dumps({"device":str(device),"total_bytes":torch.cuda.get_device_properties(device).total_memory
-                              if device.type=="cuda" else None,"peak_bytes":memory,"train":training}))
+                              if device.type=="cuda" else None,"peak_bytes":memory,"train":training,
+                              "transition": getattr(stage, "last_transition", None)}, allow_nan=False))
             return
         validation,_ = stage.epoch(val,epoch)
         candidate,allowed = validation["objective"],True
@@ -431,7 +475,7 @@ def execute(config,name,resume=False,profile=False):
                 save(run/"imu_semantic_encoder.pt",{"imu":weights["imu"]})
             if name=="ddpg":
                 for key in ("actor","critic"):
-                    save(run/f"ddpg_{key}.pt",{key:getattr(stage.rl,key).state_dict()})
+                    save(run/f"ddpg_{key}.pt",{**stage.rl.checkpoint_schema(), key:getattr(stage.rl,key).state_dict()})
         else:
             stale += 1
         row = {"epoch":epoch,"train":training,"val":validation,"updates":updates,"selected":chosen,
@@ -448,7 +492,7 @@ def execute(config,name,resume=False,profile=False):
         if stage.rl is not None:
             state.update(rl=stage.rl.state_dict(),feedback_reference=stage.feedback_reference,
                          current=stage.current, previous=stage.previous, control_weights=stage.control_weights,
-                         val_reference=stage.val_reference)
+                         val_reference=stage.val_reference, motion_calibration=stage.motion_calibration)
             save(run/"ddpg_training_state.pt",state)
         save(latest,state)
         if stale>=t["patience"]:
@@ -456,7 +500,7 @@ def execute(config,name,resume=False,profile=False):
     if name != "ddpg" and not best_path.exists():
         raise RuntimeError(f"No {name} checkpoint passed validation selection")
     if name == "ddpg" and not math.isfinite(best):
-        fixed = torch.load(run/FILES["generator"], map_location=device, weights_only=True)
+        fixed = torch.load(ex.pretrained_run/FILES["generator"], map_location=device, weights_only=True)
         stage.model["generator"].load_state_dict(fixed["generator"])
         save(best_path, fixed)
         save(best_path.with_suffix(".inference.pt"), ex.deployment(stage.model["generator"]))

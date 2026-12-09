@@ -12,3 +12,7 @@ main_v2 使用独立数据和运行目录。版本升级保留官方 Linux CUDA�
 | 集成 | Linux CUDA 小样本按阶段执行语义、蒸馏、基础和完整生成器、冻结 TransPose 反馈 DDPG、六路评价与独立包推理 |
 
 RTX 4080 SUPER 原实验主机的正式显存与长训练只在该主机完成验收。PIP 依赖隔离环境的 RBDL/URDF 和求解器，启用后需另做官方口径的真实序列联调。当前小样本成绩仅用于验证工程链路。
+
+## Motion-Aware DDPG
+
+主配置使用五路观测校准三种运动状态，并按 30 帧、六种失效和原始录制统计重建与 TransPose 反馈。DDPG 状态为 54 维，动作保持 6 维。独立配置从原运行目录读取生成器和语义学生，使用新目录存放 schema 2 的 DDPG 状态。真实 DIP-IMU 覆盖审计、32 项测试和本地 Linux CUDA 小规模反馈/训练已通过。正式训练主机上使用原预训练检查点的短程验收仍待完成。[Motion-Aware DDPG 实现与验收](MOTION_AWARE_DDPG_IMPLEMENTATION.md)。

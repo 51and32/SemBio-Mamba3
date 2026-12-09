@@ -2,7 +2,6 @@ import os
 from copy import deepcopy
 from collections import defaultdict
 
-import numpy as np
 import pytest
 import torch
 
@@ -13,7 +12,6 @@ from sembio.evaluation import signal_metrics
 from sembio.generator import Generator, pack, restore
 from sembio.kinematics import acceleration, fk
 from sembio.losses import correlations, reconstruction
-from sembio.predict import Experiment
 from sembio.rotation import axis_to_matrix, from_6d, geodesic, matrix_to_axis, quat_to_matrix, matrix_to_quat, to_6d
 from sembio.semantic import SignalEncoder
 from sembio.temporal import Bidirectional
@@ -144,7 +142,7 @@ def test_fk_and_common_acceleration_invariance():
 
 
 def test_ddpg_action_gradients_and_restore(config):
-    rl=DDPG(config["rl"],torch.device("cpu"))
+    rl=DDPG(config["rl"],torch.device("cpu"),size=11)
     before=torch.ones(5)
     after=before*0.9
     state=torch.ones(11)
@@ -158,7 +156,7 @@ def test_ddpg_action_gradients_and_restore(config):
     for i in range(2):
         stats=rl.observe(state,action,reward(before,after,before,config["rl"]),state*0.9,i==1)
     assert set(stats)=={"critic_loss","actor_loss"}
-    copy=DDPG(config["rl"],torch.device("cpu"))
+    copy=DDPG(config["rl"],torch.device("cpu"),size=11)
     copy.load_state_dict(rl.state_dict())
     torch.testing.assert_close(copy.actor(state),rl.actor(state))
     assert len(copy.replay)==2

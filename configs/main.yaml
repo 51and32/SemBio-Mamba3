@@ -81,7 +81,46 @@ rl:
   pose_weight: 0.3
   penalty: 1.0
   tolerance: 0.05
-  normalization_floor: 0.01
+  normalization_floor: 0.01   # All six existing training losses are dimensionless.
+  motion_aware:
+    enabled: true
+    classification:
+      # Window and FPS are taken from data.semantic_window and data.fps.
+      # Fit both cut points to training window scores after simulating every failure.
+      threshold_quantiles: [0.15, 0.65]
+      scale_quantile: 0.75
+      scale_floors: [0.000001, 0.000001]  # m/s² and rad/s, in the same order as the energies.
+      min_measured_fraction: 0.8
+      median_radius: 1                   # In semantic windows. Zero disables smoothing.
+      transition_fraction: 0.1           # Half-width as a fraction of the gap between cut points.
+      min_fit_windows_per_cell: 5
+    pcc_min_std: 0.001            # Within-window per-axis SD in m/s².
+    pcc_min_frames: 3
+    spectrum_min_frames: 8        # FFT requires fully measured contiguous frames.
+    min_windows: 3                # Applied to hard state support and to each metric's soft support.
+    min_frames: 60                # Probability-weighted frames or adjacent pairs per metric.
+    min_recordings: 2             # Distinct raw recordings per state/failure/metric.
+    insufficient_support: error   # error, or skip unsupported state/failure cells.
+    state_weights: {static: 1.0, low_motion: 1.0, dynamic: 1.0}
+    tolerance: {static: 0.05, low_motion: 0.05, dynamic: 0.05}
+    position_tolerance: 0.05
+    degradation_weight: 1.0       # Normalized error units, matching the improvement term.
+    prevent_positive_on_degradation: true
+    smooth_weight: 0.02           # Multiplies squared changes in the six actual loss weights.
+    # Fixed denominators add these floors to the initial feedback errors, in raw units.
+    metric_floors:
+      acc_mae: 0.05               # m/s²
+      acc_rmse: 0.05
+      mean_bias: 0.05
+      rms_amplitude_error: 0.03
+      trend_error: 0.02
+      first_difference_error: 0.01
+      orientation_error: 0.01     # rad
+      angular_velocity_error: 0.05 # rad/s
+      pcc: 0.01                  # Dimensionless, diagnostic only.
+      spectrum_error: 0.01       # m/s²
+      pose_rotation_error: 0.02   # rad
+      pose_position_error: 0.005  # m
 runtime:
   inference_windows: 8
 pose:

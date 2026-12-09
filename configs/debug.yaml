@@ -16,4 +16,8 @@ train:
   bf16: false
   warmup: 0
   epochs: {semantic: 1, distillation: 1, baseline: 1, generator: 1, ddpg: 1}
-rl: {steps: 2, batch: 2, warmup_replay: 2}
+rl:
+  steps: 2
+  batch: 2
+  warmup_replay: 2
+  motion_aware: {enabled: false}
